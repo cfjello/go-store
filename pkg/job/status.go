@@ -45,13 +45,18 @@ func (js *JobService) LatestRunGraph(key string) (types.RunGraph, error) {
 	if key == "" {
 		return types.RunGraph{}, errors.New("the key cannot be empty")
 	}
+	release, err := js.Store.DBService().HoldVersions(jobKey(key))
+	if err != nil {
+		return types.RunGraph{}, err
+	}
+	defer release()
 	storeID, err := js.Store.GetCurrStoreID(jobKey(key))
 	if err != nil {
 		return types.RunGraph{}, fmt.Errorf("no stored job graph for %q: %v", key, err)
 	}
 	// GetData unmarshals directly into the typed RunGraph.
 	var runGraph types.RunGraph
-	if _, err := js.Store.DB.GetData(storeID, &runGraph); err != nil {
+	if _, err := js.Store.DBService().GetData(storeID, &runGraph); err != nil {
 		return types.RunGraph{}, fmt.Errorf("failed to load job graph %q: %v", key, err)
 	}
 	return runGraph, nil

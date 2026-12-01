@@ -4,7 +4,7 @@ Iterators live in the `store` package, in [Iterate.go](../pkg/store/Iterate.go).
 
 There is no name registry and no SQLite cursor. `Next` is a shared pull: each call, including a call from another goroutine, consumes the next element.
 
-Walking every store id of a key is not supported. Descending order is not supported.
+`OpenVersionIter` separately walks the complete retained versions of one key. Descending order is not supported.
 
 ## Open
 
@@ -26,7 +26,7 @@ defer it.Close()
 | `Key` | Registered object key. Required when `StoreID` is empty. |
 | `StoreID` | One stored row, a ULID from `util.Ulid`. Required when `Key` is empty. `0000` is treated as empty. |
 | `JobID` | Stored on the iterator and returned by `JobID`. It does not filter rows. |
-| `Restock` | After the current collection is exhausted, call the object's update method for a new store id. |
+| `Restock` | Follow existing continuations, then run a dependency-aware job when needed. |
 
 Provide at least one of `Key` and `StoreID`.
 
@@ -37,6 +37,7 @@ Provide at least one of `Key` and `StoreID`.
 Opening fails when the key is missing, not registered, or soft-deleted, when the store id does not exist, or when it belongs to a different key.
 
 `OpenIter` does not keep the pointer. Pass `*store.Iter`. Copying the struct is not safe.
+An open iterator pins its bound version until it switches versions or is closed. With restock enabled, unread continuations are also protected.
 
 ## Read
 
@@ -55,7 +56,7 @@ for {
 
 `Next` returns one `Element`. `Value` is the element by value. The caller casts it. `Local` is the index inside the collection of that store id, and goes back to 0 when restock binds a new row. `Overall` starts at 0 and counts every element this iterator has yielded. `StoreID` stays with the element, so another caller can restock without changing an element you already took.
 
-`ctx` may be nil. `Next` then uses `context.Background()`. Cancelling `ctx` stops that caller only, and only before a restock call starts. It does not fail the iterator. `Err` stays nil.
+`ctx` may be nil. `Next` then uses `context.Background()`. Buffered elements are returned even if the context is cancelled; cancellation stops a restock attempt without making the iterator fail. A running update method does not receive the context and cannot be forcibly interrupted.
 
 A clean end returns `false` and leaves `Err` nil. Check `Err` after `Next` returns false.
 
@@ -93,43 +94,53 @@ The current collection is the window. There is no separate limit field. `Next` r
 
 ## Restock
 
-Set `Restock: true` when exhausting the current object should load another one.
+Set `Restock: true` only when each newer version is a **continuation** of the previous version, not a complete replacement dataset. This is an iterator option, not a registration property.
 
-The method called is the no-argument method named by `Store.UpdMethod()`. The default name is `SetData`, from configuration. It is invoked on the cached registered object, the same object `Register` stored.
+After exhausting a collection, the iterator first consumes existing newer versions in insertion order. If none exists, it uses the store's automatically created job service to rebuild the dependency graph, update dirty dependencies, and run the root's no-argument update method (`SetData` by default). The graph is rebuilt for each restock, so dependency changes are observed. Competing restock jobs coordinate through SQLite and recheck for an already-created continuation.
 
 ```go
-func (w *words) SetData() (string, error) {
+func (w *words) SetData() error {
     if done {
-        return "", nil
+        return nil
     }
-    id, err := persistNextPage()
-    return id, err
+    _, err := persistNextPage()
+    return err
 }
 ```
 
-The string result is the new store id. The iterator then:
+The job need not return an ID: the iterator finds the next stored version. A job that creates no version ends iteration cleanly, unless it returns the current ID (`ErrRestock`) or another nonempty ID without creating a newer version (an error). A non-nil update error is sticky. `Local` resets on each switch; `Overall` continues.
 
-1. Drops the current collection.
-2. Binds that store id.
-3. `Get`s the new object.
-4. Starts again at its first element.
-5. Resets `Local` to 0 and leaves `Overall` where it is. The next element is overall index 2 if two elements were already yielded.
-
-| Return | Result |
-|---|---|
-| `("01H...", nil)` | Switch to that row and continue. The id must differ from the current one. |
-| `("", nil)` | Clean end. `Err` is nil. |
-| a non-nil error | Sticky. Later `Next` calls return false. |
-| the current store id | Sticky `ErrRestock`. This stops a loop. |
-| no string result | Sticky. The method does not satisfy the restock contract. |
-
-An empty collection after a successful switch is also a clean end. The update produced nothing to yield.
+An empty continuation is a clean end if no later version is already available.
 
 `Restock: false` never calls the method. The iterator ends when the opened collection ends.
 
-The method runs while `Next` holds the iterator lock. It must not call `Next` on the same iterator. `Set` and `Get` are fine. A missing method, a method that requires arguments, or a panic fails the restock.
+The method runs while `Next` holds the iterator lock. It must not call methods on the same iterator. `Set` and `Get` on the store are fine. A missing method, a method that requires arguments, or a panic fails the restock.
 
-`JobID` is not passed to the method. Read it from the iterator inside `SetData` if the method needs it, or close over it. The iterator only records the value from open.
+`JobID` is not passed to the method; the iterator only records the value from open.
+
+## All complete versions
+
+```go
+it, err := s.OpenVersionIter("maker-1")
+if err != nil {
+    return err
+}
+defer it.Close()
+for {
+    version, ok := it.Next(ctx)
+    if !ok {
+        return it.Err()
+    }
+    payload := version.Value // complete typed data payload
+    _ = payload
+    _ = version.StoreID
+    _ = version.JobID
+}
+```
+
+`Next` returns retained versions in insertion order. Values are freshly decoded, detached copies: Go does not provide read-only references. Concurrent calls share the cursor. A clean `false` is temporary: call `Next` again after a later write. Cancellation is not sticky. Other errors are sticky; `Close` releases protection and returns any release error.
+
+The iterator protects its current and unread versions until it advances or closes. Versions already pruned before opening cannot be recovered. Pre-existing rows are backfilled in ID order because their original insertion order is unknown. Use distinct store IDs for distinct versions. Raw SQL writes bypass the ordering ledger and retention coordination.
 
 ## Share the pointer
 
@@ -176,15 +187,14 @@ A sticky restock error makes every `Next` return false, so the workers exit and 
 | `store: store id "..." belongs to "..."` | `StoreID` is a row for a different key. |
 | `store: no current value` | `Key` is registered but has no data row. |
 | `method SetData not found` | `Restock` is set and the cached object has no such method. |
-| `method SetData on T did not return a store id` | The method returned no string. |
 
 A clean end is not an error.
 
 ## Limits
 
-- One registered object. Not every store id of a key, and not every instance of a schema.
+- Each iterator covers one registered key, not every instance of a schema.
 - No iterator name, bookmark, seek, or reset. Resume by opening the store id you still have.
 - No descending order and no mode switch. Slices and maps yield elements; other values yield themselves.
 - The window is the current object. There is no numeric page size.
-- The update method is no-argument. It must return the new store id as a string.
+- The update method is no-argument and must persist its new version.
 - Names and bookmarks are not written to the database. Nothing here survives a restart except the rows `SetData` itself stored.

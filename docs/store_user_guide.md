@@ -47,7 +47,7 @@ Rules:
 
 ## Writing versions: Set
 
-Every `Set` writes a **new version** of the object. Versions are addressed by a fresh [ULID](https://github.com/oklog/ulid) store ID — time-ordered, so the largest ID is the newest:
+Every `Set` writes a **new version** of the object. Generated [ULID](https://github.com/oklog/ulid) store IDs increase in insertion order. Supply distinct IDs when overriding them:
 
 ```go
 meta, err := s.Set(types.SetArgs{
@@ -62,7 +62,7 @@ meta, err := s.Set(types.SetArgs{
 })
 ```
 
-- `GetCurrStoreID(key)` returns the newest store ID for a key.
+- `GetCurrStoreID(key)` returns the highest store ID for a key; with custom IDs this can differ from the latest insertion.
 - The persisted JSON is the object's **data payload**: an exported field named `Data` / `data`, or tagged `json:"data"` (see `NamesConfig.DataName`). If that field is absent, the whole object is stored — the standalone static case.
 - `Fixed` may only be flipped via `SetArgs.Fixed` **before** the object is initialized; afterwards it is frozen.
 - `Check: types.CheckOn` type-checks the write payload against `MetaData.TypeInfo` and validates the cached object before writing (see the [Validation guide](validation_user_guide.md)).
@@ -77,6 +77,36 @@ ok := s.Publish(types.SetArgs{Key: "maker-1", Object: maker})
 ```
 
 Publish skips registration metadata checks and returns a plain `bool`. It also fires change notifications.
+
+## Version retention
+
+Cleanup is opt-in per registered key:
+
+```go
+_, err := s.Register(types.RegisterArgs{
+    Key:       "maker-1",
+    Object:    maker,
+    Retention: &types.RetentionConfig{MaxVersions: 100},
+})
+```
+
+An empty `RetentionConfig` defaults to 100 versions; a negative limit is invalid. Omitting `Retention` disables cleanup for the key. Re-registering the key changes the shared policy. Cleanup starts after registration or writes and resumes after database startup; it runs in background batches and deletes older versions, including their published copies. SQLite operations and the short-lived coordination locks can still contend with reads and writes.
+
+The limit is soft: the latest inserted versions, versions pinned by running jobs or iterators, and the highest-ID row in each database layer are retained. The latter preserves current-ID and fallback reads. An open iterator holds its current version until restock or `Close`; restocking and all-version iterators also protect unread versions. Always close iterators. Jobs pin selected clean and fixed inputs and protect a dirty node's key until the run ends, because its update method does not identify the version it wrote.
+
+To keep a historical ID beyond a single `Get`, explicitly pin it before it can be pruned:
+
+```go
+release, err := s.PinVersion("maker-1", storeID)
+if err != nil {
+    return err // the version may already have been deleted
+}
+defer release()
+```
+
+`GetCurrStoreID` alone does not pin an ID. Update methods that read historical IDs outside their job graph must pin them explicitly. Old run-graph snapshots and pagination cursors do not pin their referenced versions; historical reads can fail after cleanup.
+
+Cleanup coordinates cooperating processes through SQLite, using the main database in file mode or the attached database in memory mode. All processes must use this version of the library and the same coordination database, with reliable SQLite filesystem locking; direct SQL writes or deletions bypass the protection. Pins and short-lived read/write holds are stored in SQLite, so even reads require database write access. See [Database and Persistence](database_user_guide.md#retention-lock-recovery) for crash recovery.
 
 ## Reading objects
 

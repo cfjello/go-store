@@ -22,14 +22,16 @@ import (
 )
 
 type (
-	Store      = store.Store
-	Notifier   = store.Notifier
-	OpenOpts   = store.OpenOpts
-	Iter       = store.Iter
-	Element    = store.Element
-	JobService = job.JobService
-	Status     = job.Status
-	RunStatus  = job.RunStatus
+	Store       = store.Store
+	Notifier    = store.Notifier
+	OpenOpts    = store.OpenOpts
+	Iter        = store.Iter
+	Element     = store.Element
+	Version     = store.Version
+	VersionIter = store.VersionIter
+	JobService  = job.JobService
+	Status      = job.Status
+	RunStatus   = job.RunStatus
 )
 
 var (
@@ -44,25 +46,26 @@ func NewStoreService(reset bool) *Store {
 }
 
 // NewJobService builds a JobService on s and registers it as the store's
-// change notifier. Repeated calls return the process-wide singleton.
+// change notifier. Repeated calls for the same store return the same service.
 func NewJobService(s *Store) *JobService {
 	return job.NewJobService(s)
 }
 
 type (
-	RegisterArgs = types.RegisterArgs
-	SetArgs      = types.SetArgs
-	PublishArgs  = types.PublishArgs
-	MetaData     = types.MetaData
-	Dependencies = types.Dependencies
-	NotifyList   = types.NotifyList
-	CheckMode    = types.CheckMode
-	RunGraph     = types.RunGraph
-	RunNode      = types.RunNode
-	JobVertex    = types.JobVertex
-	JobDbEntry   = types.JobDbEntry
-	ADT_Job      = types.ADT_Job
-	ExtError     = types.ExtError
+	RegisterArgs    = types.RegisterArgs
+	RetentionConfig = types.RetentionConfig
+	SetArgs         = types.SetArgs
+	PublishArgs     = types.PublishArgs
+	MetaData        = types.MetaData
+	Dependencies    = types.Dependencies
+	NotifyList      = types.NotifyList
+	CheckMode       = types.CheckMode
+	RunGraph        = types.RunGraph
+	RunNode         = types.RunNode
+	JobVertex       = types.JobVertex
+	JobDbEntry      = types.JobDbEntry
+	ADT_Job         = types.ADT_Job
+	ExtError        = types.ExtError
 )
 
 const (

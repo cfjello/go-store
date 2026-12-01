@@ -12,6 +12,9 @@ import (
 // so the job and notification tests exercise the multi-connection pool, and
 // parallel test packages never share a database file.
 func TestMain(m *testing.M) {
+	if os.Getenv("GO_STORE_RETENTION_HELPER") == "1" {
+		os.Exit(m.Run())
+	}
 	dir, err := os.MkdirTemp("", "go-store-job-*")
 	if err != nil {
 		panic(err)

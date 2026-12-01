@@ -44,7 +44,7 @@ err = db.DetachFileDB("persist")
 
 ## Storage model
 
-Four tables hold everything (created in both the main and the attached schema):
+Four data tables are created in both the main and the attached schema:
 
 | Table | Contents |
 |---|---|
@@ -53,7 +53,28 @@ Four tables hold everything (created in both the main and the attached schema):
 | `graph` | Stored dependency/run graphs, keyed by `graph_id`. |
 | `job` | Job definitions, keyed by `(job_id, meta_key)`. |
 
-Every write is a **new row**, never an update-in-place: versions are immutable and time-ordered by their ULID store IDs. `GetCurrStoreID(key)` finds the newest version of a key; the store's `Get` then fetches that row. `UnRegister` only stamps the metadata's `SoftDel` field — history is preserved.
+The coordination schema also has `retention_policies`, `retention_locks`, `retention_ranges`, `restock_claims`, `version_order`, and `version_clock`. It is `main` for a file database and the attached file schema for an in-memory main database. Generated IDs, the version row, and its insertion-order entry are committed together. Existing rows are initially ordered by ID; their original insertion order cannot be recovered. Ordering entries are retained after payload cleanup and can grow over time.
+
+Every write is a **new row**, never an update-in-place: versions are immutable and time-ordered by their ULID store IDs. `GetCurrStoreID(key)` finds the newest version of a key; the store's `Get` then fetches that row. `UnRegister` only stamps the metadata's `SoftDel` field. History is preserved unless [version retention](store_user_guide.md#version-retention) was enabled for that key.
+
+## Retention lock recovery
+
+Locks are deliberately not expired: a paused process could still need its versions. A crash or failed lock release can leave rows behind, preventing cleanup. Errors are logged, and blocked cleanup retries in the background.
+
+Inspect `retention_locks`, `retention_ranges`, and `restock_claims` in the coordination database. `owner_id` contains the host, process ID, and a unique instance ULID; a lock's `data_id` is empty for a temporary key-wide hold. **Only after confirming that the exact owner process is no longer running**, remove that owner's rows (and back up the database first):
+
+```sql
+SELECT owner_id, meta_key, data_id FROM retention_locks;
+SELECT owner_id, meta_key, after_seq FROM retention_ranges;
+SELECT owner_id, meta_key FROM restock_claims;
+DELETE FROM retention_locks WHERE owner_id = ?;
+DELETE FROM retention_ranges WHERE owner_id = ?;
+DELETE FROM restock_claims WHERE owner_id = ?;
+```
+
+Bind the exact `owner_id` for each statement. Never clear entries belonging to a live process, even if it appears idle. Cleanup retries after removal; an abandoned restock claim otherwise blocks new restock jobs. Close iterators and release explicit pins before closing the database to avoid stranded locks.
+
+Separate in-memory main databases can coordinate through a shared attachment, but cannot see each other's unpublished in-memory rows. Publish a version to make it visible through the attachment.
 
 Prepared statements are built once at startup (`PrepareStmts`) and reused for the life of the process.
 

@@ -22,6 +22,7 @@ defer it.Close()
 You may open by `Key` (binds the newest store ID), by `StoreID` (the key is resolved from the row), or both (the row must belong to the key). Opening fails for unknown, unregistered, or soft-deleted keys.
 
 `OpenIter` returns a `*store.Iter` — always pass the pointer; copying the struct is not safe.
+It pins its current version against retention cleanup until restock or `Close`.
 
 ## Consume elements
 
@@ -53,15 +54,38 @@ Each `Element` carries:
 
 ## Restock: follow a live object
 
-With `Restock: true`, exhausting the current collection calls the object's update method (the method named by the store's `UpdMethod`, `SetData` by default) and rebinds the iterator to the store ID it returns:
+Use `Restock: true` only when each version continues the previous dataset rather than repeating it:
 
 ```go
 it, err := s.OpenIter(store.OpenOpts{Key: "feed-1", Restock: true})
 ```
 
-- An empty string from the update method ends iteration cleanly (`Err()` stays nil).
-- Returning the store ID the iterator is already reading is an error (`store.ErrRestock`).
+- Existing continuations are consumed in insertion order before any new work starts.
+- When none exists, a job updates dirty dependencies and calls the object's update method (`SetData` by default). The job service is created automatically and the dependency graph is refreshed.
+- If the job creates no version, iteration ends cleanly; an update error is reported by `Err()`.
 - `Local` resets to 0 on the new row; `Overall` keeps counting.
+
+## Iterate complete versions
+
+```go
+versions, err := s.OpenVersionIter("readings-1")
+if err != nil {
+	return err
+}
+defer versions.Close()
+for {
+	version, ok := versions.Next(ctx)
+	if !ok {
+		break
+	}
+	fmt.Println(version.StoreID, version.JobID, version.Value)
+}
+if err := versions.Err(); err != nil {
+	return err
+}
+```
+
+Each value is a detached, typed copy of the complete stored payload. The iterator is live: after a clean end, call `Next` again to see later writes. Close it to release protection of the current and unread versions. Already-pruned versions cannot be recovered.
 
 ## Inspect and stop
 
@@ -74,10 +98,9 @@ err := it.Err()     // sticky error, ErrClosed after Close, nil after a clean en
 it.Close()          // finish; second call is a no-op
 ```
 
-Cancelling the `ctx` passed to `Next` stops only that caller and only before a restock starts; it never fails the iterator.
+Cancelling the `ctx` passed to element `Next` stops a restock attempt without a sticky iterator error; buffered elements can still be returned. Update methods do not receive the context and cannot be forcibly interrupted.
 
 ## Limitations
 
-- Walking every store ID of a key is not supported.
 - Descending order is not supported.
 - The stored document is loaded fresh from the database into a new value of the registered type; the cache only supplies the type and, when restocking, the update method.

@@ -1,7 +1,13 @@
 package job_test
 
 import (
+	"bufio"
+	"context"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +16,371 @@ import (
 	"github.com/cfjello/go-store/pkg/types"
 	"github.com/cfjello/go-store/pkg/util"
 )
+
+func TestOrderedWriteProcessHelper(t *testing.T) {
+	if os.Getenv("GO_STORE_ORDER_HELPER") != "1" {
+		t.Skip("subprocess helper")
+	}
+	s := store.New(nil, false)
+	fmt.Println("READY")
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	for i := 0; i < 25; i++ {
+		if _, err := s.Set(types.SetArgs{Key: os.Getenv("GO_STORE_ORDER_KEY"), Object: []string{"child"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOrderedWritesAcrossProcesses(t *testing.T) {
+	s := store.New(nil, false)
+	key := "ordered-process-writes"
+	if _, err := s.Register(types.RegisterArgs{Key: key, Object: []string{"initial"}, Init: true}); err != nil {
+		t.Fatal(err)
+	}
+	it, err := s.OpenVersionIter(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer it.Close()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestOrderedWriteProcessHelper$")
+	cmd.Env = append(os.Environ(), "GO_STORE_RETENTION_HELPER=1", "GO_STORE_ORDER_HELPER=1", "GO_STORE_ORDER_KEY="+key)
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	var waitErr error
+	wait := func() {
+		once.Do(func() {
+			_, _ = fmt.Fprintln(stdin)
+			_ = stdin.Close()
+			waitErr = cmd.Wait()
+		})
+	}
+	t.Cleanup(wait)
+	ready := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(stdout).ReadString('\n')
+		ready <- line
+	}()
+	select {
+	case line := <-ready:
+		if line != "READY\n" {
+			t.Fatalf("helper output = %q", line)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ordered-write helper did not start")
+	}
+	if _, err := fmt.Fprintln(stdin); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 25; i++ {
+		if _, err := s.Set(types.SetArgs{Key: key, Object: []string{"parent"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait()
+	if waitErr != nil {
+		t.Fatal(waitErr)
+	}
+	var last string
+	count := 0
+	for {
+		version, ok := it.Next(context.Background())
+		if !ok {
+			break
+		}
+		if last != "" && version.StoreID <= last {
+			t.Fatalf("IDs not in commit order: %s then %s", last, version.StoreID)
+		}
+		last = version.StoreID
+		count++
+	}
+	if err := it.Err(); err != nil || count != 51 {
+		t.Fatalf("versions = %d, error %v; want 51", count, err)
+	}
+}
+
+func TestRetentionProcessHelper(t *testing.T) {
+	if os.Getenv("GO_STORE_RETENTION_HELPER") != "1" {
+		t.Skip("subprocess helper")
+	}
+	s := store.New(nil, false)
+	var release func()
+	if os.Getenv("GO_STORE_RETENTION_RANGE") == "1" {
+		r, err := s.DB.OpenVersionRange(os.Getenv("GO_STORE_RETENTION_KEY"), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release = func() {
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		var err error
+		release, err = s.PinVersion(os.Getenv("GO_STORE_RETENTION_KEY"), os.Getenv("GO_STORE_RETENTION_ID"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	fmt.Println("READY")
+	if os.Getenv("GO_STORE_RETENTION_CRASH") == "1" {
+		os.Exit(0)
+	}
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	release()
+	if err := s.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetentionAcrossProcessesAndCrashRecovery(t *testing.T) {
+	for _, mode := range []string{"release", "crash", "range"} {
+		t.Run(mode, func(t *testing.T) {
+			s := store.New(nil, false)
+			key := "retention-process-" + mode
+			if _, err := s.Register(types.RegisterArgs{
+				Key: key, Object: "old", Init: true, Retention: &types.RetentionConfig{MaxVersions: 1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			oldID, err := s.GetCurrStoreID(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(exe, "-test.run=^TestRetentionProcessHelper$")
+			cmd.Env = append(os.Environ(),
+				"GO_STORE_RETENTION_HELPER=1", "GO_STORE_RETENTION_KEY="+key,
+				"GO_STORE_RETENTION_ID="+oldID)
+			if mode == "crash" {
+				cmd.Env = append(cmd.Env, "GO_STORE_RETENTION_CRASH=1")
+			}
+			if mode == "range" {
+				cmd.Env = append(cmd.Env, "GO_STORE_RETENTION_RANGE=1")
+			}
+			cmd.Stderr = os.Stderr
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			var waitOnce sync.Once
+			var waitErr error
+			wait := func() {
+				waitOnce.Do(func() {
+					_, _ = fmt.Fprintln(stdin)
+					_ = stdin.Close()
+					waitErr = cmd.Wait()
+				})
+			}
+			t.Cleanup(wait)
+			ready := make(chan string, 1)
+			go func() {
+				line, _ := bufio.NewReader(stdout).ReadString('\n')
+				ready <- line
+			}()
+			select {
+			case line := <-ready:
+				if line != "READY\n" {
+					t.Fatalf("helper output = %q", line)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("helper did not pin the version")
+			}
+			if mode == "crash" {
+				wait()
+				if waitErr != nil {
+					t.Fatal(waitErr)
+				}
+			}
+			for i := 0; i < 3; i++ {
+				if _, err := s.Set(types.SetArgs{Key: key, Object: "new"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.DB.WaitRetention()
+			ids, err := s.DB.ListVersions(key, 10, "")
+			want := 2
+			if mode == "range" {
+				want = 4
+			}
+			if err != nil || len(ids) != want {
+				t.Fatalf("cross-process pin: versions %v, error %v", ids, err)
+			}
+			if mode != "crash" {
+				wait()
+				if waitErr != nil {
+					t.Fatal(waitErr)
+				}
+			} else {
+				result, err := s.DB.DB.Exec("DELETE FROM main.retention_locks WHERE meta_key = ? AND data_id = ?", key, oldID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, _ := result.RowsAffected(); n != 1 {
+					t.Fatalf("stale pin count = %d, want 1", n)
+				}
+			}
+			deadline := time.Now().Add(8 * time.Second)
+			for {
+				ids, err = s.DB.ListVersions(key, 10, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(ids) == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("cleanup did not retry after %s: %v", mode, ids)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		})
+	}
+}
+
+type retentionJobObject struct {
+	Data struct{} `json:"data"`
+	run  func() error
+}
+
+func (o *retentionJobObject) SetData() error { return o.run() }
+
+func TestRetentionProtectsSelectedJobVersions(t *testing.T) {
+	s := store.New(nil, false)
+	js := &job.JobService{Store: s}
+	fixedKey, childKey, cleanKey, rootKey := "retention-fixed", "retention-child", "retention-clean", "retention-root"
+	retention := &types.RetentionConfig{MaxVersions: 1}
+	if _, err := s.Register(types.RegisterArgs{
+		Key: fixedKey, Object: "old", Init: true, Retention: retention,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixedID, err := s.GetCurrStoreID(fixedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID := make(chan string, 1)
+	childContinue := make(chan struct{})
+	var childOnce sync.Once
+	t.Cleanup(func() { childOnce.Do(func() { close(childContinue) }) })
+	clean := &retentionJobObject{run: func() error { return errors.New("clean node unexpectedly ran") }}
+	if _, err := s.Register(types.RegisterArgs{Key: cleanKey, Object: clean, Init: true, Retention: retention}); err != nil {
+		t.Fatal(err)
+	}
+	cleanID, err := s.GetCurrStoreID(cleanKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := &retentionJobObject{}
+	child.run = func() error {
+		if _, err := s.Set(types.SetArgs{Key: childKey, Object: child}); err != nil {
+			return err
+		}
+		id, err := s.GetCurrStoreID(childKey)
+		if err == nil {
+			childID <- id
+			<-childContinue
+		}
+		return err
+	}
+	started, unblock := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(unblock) }) })
+	root := &retentionJobObject{run: func() error {
+		close(started)
+		<-unblock
+		return nil
+	}}
+	for _, args := range []types.RegisterArgs{
+		{Key: childKey, Object: child, AlwaysRun: true, Retention: retention},
+		{Key: rootKey, Object: root, AlwaysRun: true, DependsOn: types.Dependencies{DependsOn: []string{fixedKey, childKey, cleanKey}}},
+	} {
+		if _, err := s.Register(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := js.RunGraph(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := js.ExecRunGraph(rootKey); done <- err }()
+	var producedID string
+	select {
+	case producedID = <-childID:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dirty node did not produce a version")
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := s.Set(types.SetArgs{Key: childKey, Object: child}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	childOnce.Do(func() { close(childContinue) })
+	waitStarted(t, started, "retention root")
+	for i := 0; i < 3; i++ {
+		if _, err := s.Set(types.SetArgs{Key: fixedKey, Object: "new"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Set(types.SetArgs{Key: childKey, Object: child}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Set(types.SetArgs{Key: cleanKey, Object: clean}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.DB.WaitRetention()
+	for _, pair := range [][2]string{{fixedKey, fixedID}, {childKey, producedID}, {cleanKey, cleanID}} {
+		ids, err := s.DB.ListVersions(pair[0], 10, "")
+		want := 2
+		if pair[0] == childKey {
+			want = 7
+		}
+		if err != nil || len(ids) != want {
+			t.Fatalf("versions for %s while running = %v, error %v", pair[0], ids, err)
+		}
+		if _, err := s.Get(pair[1], pair[0], nil); err != nil {
+			t.Fatalf("job version %s missing: %v", pair[1], err)
+		}
+	}
+	once.Do(func() { close(unblock) })
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	s.DB.WaitRetention()
+	for _, key := range []string{fixedKey, childKey, cleanKey} {
+		ids, err := s.DB.ListVersions(key, 10, "")
+		if err != nil || len(ids) != 1 {
+			t.Fatalf("versions for %s after job = %v, error %v", key, ids, err)
+		}
+	}
+}
 
 type setDataObj struct {
 	Data  struct{} `json:"data"`
@@ -129,12 +500,12 @@ func TestExecRunGraphStoreIDRules(t *testing.T) {
 		t.Fatalf("job store ID: %v", err)
 	}
 	var stored types.RunGraph
-	if _, err := js.Store.DB.GetData(graphID, &stored); err != nil {
+	if _, err := js.Store.DBService().GetData(graphID, &stored); err != nil {
 		t.Fatalf("load job graph: %v", err)
 	}
 	stored.Nodes["id-fixed"].Fixed = true
 	jobID := util.Ulid()
-	if ok := js.Store.DB.UpsertData(jKey, types.SetArgs{
+	if ok := js.Store.DBService().UpsertData(jKey, types.SetArgs{
 		Key:     jKey,
 		StoreId: jobID,
 		JobId:   jobID,
@@ -312,7 +683,7 @@ func TestExecRunGraphLevelIncreaseStartsNewBranch(t *testing.T) {
 		nodes[key] = &types.RunNode{Key: key, Level: level}
 	}
 	jobID := util.Ulid()
-	if ok := js.Store.DB.UpsertData("br-root_job", types.SetArgs{
+	if ok := js.Store.DBService().UpsertData("br-root_job", types.SetArgs{
 		Key:     "br-root_job",
 		StoreId: jobID,
 		JobId:   jobID,

@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"log"
 	"reflect"
 	"sync"
 
@@ -11,6 +12,7 @@ import (
 
 	// "github.com/cfjello/go-store/pkg/job"
 	"github.com/cfjello/go-store/pkg/config"
+	"github.com/cfjello/go-store/pkg/job"
 	"github.com/cfjello/go-store/pkg/perf"
 	"github.com/cfjello/go-store/pkg/types"
 	"github.com/cfjello/go-store/pkg/util"
@@ -49,7 +51,9 @@ type Store struct {
 	// notifier receives change notifications after successful Set/Publish
 	// calls. Set once during setup via SetNotifier (nil-safe: no notifier
 	// means no notifications).
-	notifier Notifier
+	notifier   Notifier
+	jobOnce    sync.Once
+	jobService *job.JobService
 }
 
 // var Store *StoreService
@@ -96,6 +100,15 @@ func (s *Store) UpdMethod() string {
 	return s.updMethod
 }
 
+// DBService returns the database used by the store.
+func (s *Store) DBService() *database.DBService { return s.DB }
+
+// JobService returns this store's lazily constructed job service.
+func (s *Store) JobService() *job.JobService {
+	s.jobOnce.Do(func() { s.jobService = job.NewLocalJobService(s) })
+	return s.jobService
+}
+
 // Register registers an object in the store
 func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 	defer perf.Track("store.Register")()
@@ -107,6 +120,22 @@ func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 	if args.Object == nil {
 		return types.MetaData{}, fmt.Errorf("the address of the object is not valid")
 	}
+	var retention *types.RetentionConfig
+	if args.Retention != nil {
+		if args.Retention.MaxVersions < 0 {
+			return types.MetaData{}, errors.New("retention max versions cannot be negative")
+		}
+		max := args.Retention.MaxVersions
+		if max == 0 {
+			max = 100
+		}
+		retention = &types.RetentionConfig{MaxVersions: max}
+	}
+	release, err := s.DB.HoldVersions(args.Key)
+	if err != nil {
+		return types.MetaData{}, err
+	}
+	defer release()
 	// No update method means a standalone static data object: jobs never
 	// recompute it, so Fixed is forced on regardless of the caller's flag.
 	if !s.hasUpdMethod(args.Object) {
@@ -135,6 +164,7 @@ func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 		Check:     args.Check,
 		SoftDel:   s.SoftDel,
 		AlwaysRun: args.AlwaysRun,
+		Retention: retention,
 	}
 
 	// Resolve the dependencies for the metadata: when the parent key equals the
@@ -171,6 +201,13 @@ func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 	if !s.SetMeta(meta.Key, meta) {
 		return types.MetaData{}, fmt.Errorf("failed to register object named: %s", args.Key)
 	}
+	maxVersions := 0
+	if meta.Retention != nil {
+		maxVersions = meta.Retention.MaxVersions
+	}
+	if err := s.DB.ConfigureRetention(meta.Key, maxVersions); err != nil {
+		return types.MetaData{}, err
+	}
 	if meta.Init {
 		checkMode := types.CheckSkip
 		if args.Check {
@@ -206,20 +243,19 @@ func (s *Store) Set(args types.SetArgs) (types.MetaData, error) {
 	if args.Object == nil || args.Key == "" {
 		return types.MetaData{}, errors.New("an named object must be passed to the store")
 	}
-
-	// Each Set is a new data version. StoreId is data_id; Key is meta_key so
-	// GetCurrStoreID(Key) returns this id. JobId may be reused across versions.
-	storeID := util.Ulid()
-	args.StoreId = storeID
-	if args.JobId == "" {
-		args.JobId = storeID
+	release, err := s.DB.HoldVersions(args.Key)
+	if err != nil {
+		return types.MetaData{}, err
 	}
+	defer release()
+
+	// Set always allocates its store ID inside the database transaction.
+	args.StoreId = ""
 
 	if args.ParentKey == "" {
 		args.ParentKey = args.Key
 	}
 
-	var meta types.MetaData
 	meta, err := s.GetMeta(args.Key, args.ParentKey)
 	if err != nil {
 		return types.MetaData{}, fmt.Errorf("object %s is not registered: %v", args.Key, err)
@@ -258,6 +294,7 @@ func (s *Store) Set(args types.SetArgs) (types.MetaData, error) {
 	if !s.DB.SetData(args.Key, args) {
 		return types.MetaData{}, fmt.Errorf("failed to store data for %s", meta.Key)
 	}
+	s.scheduleRetention(args.Key)
 	// The write succeeded: notify every object named in the notify list.
 	s.notifyChange(meta)
 	return meta, nil
@@ -265,11 +302,18 @@ func (s *Store) Set(args types.SetArgs) (types.MetaData, error) {
 
 func (s *Store) Publish(args types.SetArgs) bool {
 	defer perf.Track("store.Publish")()
+	release, err := s.DB.HoldVersions(args.Key)
+	if err != nil {
+		log.Printf("failed to protect published key %q: %v", args.Key, err)
+		return false
+	}
+	defer release()
 	args.Publish = true
 	args.Object = s.storedPayload(args.Object)
 	if !s.DB.SetData(args.Key, args) {
 		return false
 	}
+	s.scheduleRetention(args.Key)
 	// The write succeeded: notify every object named in the notify list. A
 	// metadata lookup failure only skips the notification, never the publish.
 	if meta, err := s.GetMeta(args.Key); err == nil {
@@ -421,6 +465,11 @@ func (s *Store) Get(storeID string, key string, userObj any) (any, error) {
 	if key == "" && storeID == "" {
 		return *new(any), errors.New("no \"key\" provided for Get()")
 	}
+	release, err := s.DB.ReadGuard(key, storeID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to protect version %q: %w", storeID, err)
+	}
+	defer release()
 	// Here we lookup the latest storeID from metadata if not provided
 	if storeID == "" {
 		SID, err := s.DB.GetCurrStoreID(key)
@@ -441,6 +490,19 @@ func (s *Store) Get(storeID string, key string, userObj any) (any, error) {
 		return *new(any), fmt.Errorf("failed to fetch data for %s with storeId: %s: %v", key, storeID, err)
 	}
 	return objData, nil
+}
+
+func (s *Store) scheduleRetention(key string) {
+	if err := s.DB.RefreshRetention(key); err != nil {
+		log.Printf("failed to schedule retention for %q: %v", key, err)
+	}
+}
+
+// PinVersion protects an existing version from cleanup until the returned
+// release function is called. The release function is safe to call twice.
+func (s *Store) PinVersion(key, storeID string) (func(), error) {
+	_, release, err := s.DB.PinVersion(key, storeID)
+	return release, err
 }
 
 // hasUpdMethod reports whether obj implements the store's no-argument update method.

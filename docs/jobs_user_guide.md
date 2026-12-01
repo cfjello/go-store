@@ -27,7 +27,7 @@ s := store.NewStoreService(false)
 js := job.NewJobService(s) // installs itself as the store's change notifier
 ```
 
-`NewJobService` returns a process-wide instance. Construction wires notifications: every successful `Set`/`Publish` on a key enqueues runs for the keys on its notify list (see [Notifications](notifications_user_guide.md)).
+`NewJobService` returns the service associated with that store. Construction wires notifications: every successful `Set`/`Publish` on a key enqueues runs for the keys on its notify list (see [Notifications](notifications_user_guide.md)). Restocking an iterator creates the per-store service automatically, without enabling notifications; call `NewJobService` explicitly to wire them. The service's public `Store` field is now a `job.Store` interface rather than a concrete `*store.Store`.
 
 ## Build and inspect the dependency graph
 
@@ -68,6 +68,8 @@ rg, err := js.ExecRunGraph("latte-1")
 - **`Fixed`**: never dirty — the node (and its subtree) is skipped.
 
 Execution is level-aware: nodes at the same depth run concurrently, and moving up a branch waits for every deeper in-flight call to finish. A failed lookup or call stops later launches and is returned as an error; the partially updated `RunGraph` is discarded.
+
+While execution is running, selected clean and fixed versions are protected from retention cleanup. A dirty node's key remains protected until the run ends: update methods do not report their written store ID, and another writer could publish before the job identifies it. Update methods that rely on historical versions outside the graph must explicitly use `Store.PinVersion`; see [Version retention](store_user_guide.md#version-retention).
 
 ## Notification-driven runs
 

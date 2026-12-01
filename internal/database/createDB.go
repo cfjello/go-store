@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -19,6 +20,66 @@ func initDB(db *sql.DB, reset bool, alias string) error {
 
 	err = createTables(db, alias)
 	if err != nil {
+		return err
+	}
+	schema := "main"
+	if alias != "" {
+		schema = alias
+	}
+	if !schemaIdentRe.MatchString(schema) {
+		return fmt.Errorf("invalid retention schema %q", schema)
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.retention_locks (
+		token TEXT PRIMARY KEY, owner_id TEXT NOT NULL, meta_key TEXT NOT NULL, data_id TEXT NOT NULL
+	)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS " + schema + ".idx_retention_locks_key ON retention_locks(meta_key, data_id)"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.retention_ranges (
+		token TEXT PRIMARY KEY, owner_id TEXT NOT NULL, meta_key TEXT NOT NULL, after_seq INTEGER NOT NULL
+	)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS " + schema + ".idx_retention_ranges_key ON retention_ranges(meta_key, after_seq)"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.restock_claims (
+		meta_key TEXT PRIMARY KEY, token TEXT NOT NULL, owner_id TEXT NOT NULL
+	)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.retention_policies (
+		meta_key TEXT PRIMARY KEY, max_versions INTEGER NOT NULL
+	)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.version_order (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT, meta_key TEXT NOT NULL, data_id TEXT NOT NULL,
+		UNIQUE(meta_key, data_id)
+	)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS " + schema + ".idx_version_order_id ON version_order(data_id)"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.version_clock (
+		id INTEGER PRIMARY KEY CHECK(id = 1), last_id TEXT NOT NULL
+	)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec("INSERT OR IGNORE INTO " + schema + ".version_clock(id, last_id) VALUES (1, '')"); err != nil {
+		return err
+	}
+	versions := "SELECT meta_key, data_id FROM main.data"
+	if alias != "" {
+		versions += " UNION SELECT meta_key, data_id FROM " + alias + ".data"
+	}
+	if _, err := db.Exec("INSERT OR IGNORE INTO " + schema + ".version_order(meta_key, data_id) SELECT v.meta_key, v.data_id FROM (" + versions + ") v WHERE NOT EXISTS (SELECT 1 FROM " + schema + ".version_order o WHERE o.meta_key = v.meta_key AND o.data_id = v.data_id) ORDER BY v.data_id, v.meta_key"); err != nil {
+		return err
+	}
+	if err := seedVersionClock(db, schema); err != nil {
 		return err
 	}
 	err = CreateIndexes(db, alias)
@@ -164,6 +225,31 @@ func CreateIndexes(db *sql.DB, alias string) error {
 func dropTables(db *sql.DB, reset bool, alias string) error {
 	if !reset {
 		return nil
+	}
+	schema := "main"
+	if alias != "" {
+		schema = alias
+	}
+	if !schemaIdentRe.MatchString(schema) {
+		return fmt.Errorf("invalid retention schema %q", schema)
+	}
+	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".retention_locks"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".retention_ranges"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".restock_claims"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".retention_policies"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".version_order"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".version_clock"); err != nil {
+		return err
 	}
 
 	// Get table names dynamically using reflection on CreateStmtSql struct

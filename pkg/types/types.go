@@ -11,6 +11,11 @@ type Dependencies struct {
 	DependsOn []string `json:"depends,omitempty"`
 }
 
+// Notifier receives change notifications for registered objects.
+type Notifier interface {
+	Notify(key string) error
+}
+
 // MetaData represents metadata about stored objects
 type MetaData struct {
 	Key   string `json:"key"`
@@ -26,6 +31,13 @@ type MetaData struct {
 	DependsOn Dependencies        `json:"depends,omitempty"`
 	NotifyTo  NotifyList          `json:"notifyTo,omitempty"`
 	TypeInfo  dynReflect.TypeInfo `json:"typeInfo,omitempty"`
+	Retention *RetentionConfig    `json:"retention,omitempty"`
+}
+
+// RetentionConfig enables version cleanup for a registered key.
+// MaxVersions defaults to 100 when zero.
+type RetentionConfig struct {
+	MaxVersions int `json:"maxVersions,omitempty"`
 }
 
 type JobDbEntry struct {
@@ -120,13 +132,14 @@ type RegisterArgs struct {
 	Key       string `json:"key"`
 	ParentKey string `json:"schemaKey,omitempty"`
 	// SchemaDef interface{}  `json:"schema,omitempty"`
-	Object    any          `json:"object,omitempty"`
-	Init      bool         `json:"init,omitempty"`
-	Check     bool         `json:"check,omitempty"`
-	Fixed     bool         `json:"fixed,omitempty"`
-	AlwaysRun bool         `json:"alwaysRun,omitempty"`
-	DependsOn Dependencies `json:"depends,omitempty"`
-	NotifyTo  NotifyList   `json:"notifyTo,omitempty"`
+	Object    any              `json:"object,omitempty"`
+	Init      bool             `json:"init,omitempty"`
+	Check     bool             `json:"check,omitempty"`
+	Fixed     bool             `json:"fixed,omitempty"`
+	AlwaysRun bool             `json:"alwaysRun,omitempty"`
+	DependsOn Dependencies     `json:"depends,omitempty"`
+	NotifyTo  NotifyList       `json:"notifyTo,omitempty"`
+	Retention *RetentionConfig `json:"retention,omitempty"`
 }
 
 // PublishArgs represents arguments for the publish operation

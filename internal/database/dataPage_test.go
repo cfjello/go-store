@@ -2,10 +2,54 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestVersionOrderBackfillsLegacyRowsOnRestart(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := createTables(db, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"z", "a"} {
+		if _, err := db.Exec("INSERT INTO data (data_id, job_id, meta_key, data_json) VALUES (?, ?, ?, ?)", id, id, "legacy", `[]`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := initDB(db, false, ""); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := db.Query("SELECT data_id FROM version_order WHERE meta_key = ? ORDER BY seq", "legacy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) != 2 || ids[0] != "a" || ids[1] != "z" {
+			t.Fatalf("backfilled IDs on startup %d = %v", i, ids)
+		}
+	}
+}
 
 var pageDB *DBService
 

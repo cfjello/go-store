@@ -80,11 +80,10 @@ func main() {
 
 		// Create RegisterArgs and register the schema entry
 		regArgs := types.RegisterArgs{
-			Key:         id,
-			ObjectGroup: "jsonld",
-			DataObject:  graphItem,
-			Init:        true,
-			Check:       false,
+			Key:    id,
+			Object: graphItem,
+			Init:   true,
+			Check:  false,
 		}
 		_, err := DataStore.Register(regArgs)
 		if err != nil {
@@ -101,9 +100,9 @@ func main() {
 			// storeId := DataStore.Get()
 			res := DataStore.Publish(types.SetArgs{
 				Key:       regArgs.Key,
-				Object:    regArgs.Object.DataObject,
+				Object:    regArgs.Object,
 				JobId:     "",
-				Check:     regArgs.Check,
+				Check:     types.CheckSkip,
 				ParentKey: regArgs.ParentKey,
 			})
 			elapsed2 := time.Since(startTime).Milliseconds()

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cfjello/go-store/pkg/config"
@@ -27,6 +28,10 @@ type DBService struct {
 	SQL     map[string]*sql.Stmt
 	DbUrl   string // URL of the main database (":memory:" or a file DSN)
 	DbAlias string // Alias of the attached persist layer; empty when there is none
+
+	retentionMu    sync.Mutex
+	retention      retentionState
+	retentionOwner string
 }
 
 var dbInstance *DBService
@@ -73,11 +78,17 @@ func New(reset bool) *DBService {
 		db.SetMaxIdleConns(n)
 	}
 
+	host, hostErr := os.Hostname()
+	if hostErr != nil {
+		log.Printf("Could not identify retention lock host: %v", hostErr)
+		host = "unknown"
+	}
 	dbInstance = &DBService{
-		DbUrl:   dbURL,
-		DB:      db,
-		SQL:     nil, // Will be populated by PrepareStmts
-		DbAlias: "",  // Set when a persist layer is attached below
+		DbUrl:          dbURL,
+		DB:             db,
+		SQL:            nil, // Will be populated by PrepareStmts
+		DbAlias:        "",  // Set when a persist layer is attached below
+		retentionOwner: fmt.Sprintf("%s:%d:%s", host, os.Getpid(), util.Ulid()),
 	}
 
 	// Optionally attach a file database as the persist layer. This is only
@@ -109,6 +120,9 @@ func New(reset bool) *DBService {
 	}
 
 	dbInstance.SQL = sqlStmts
+	if err := dbInstance.startRetention(); err != nil {
+		log.Fatalf("Failed to load retention policies: %v", err)
+	}
 
 	// defer dbInstance.Close() // Ensure the database is closed when the program exits
 	return dbInstance
@@ -140,28 +154,15 @@ func ensureParentDir(dbURL string) error {
 func (s *DBService) SetData(key string, args types.SetArgs) bool {
 	defer perf.Track("db.SetData")()
 	// Implementation for setting data in the database
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
 	ObjJSON, err := marshalStoredObject(args.Object)
 	if err != nil {
 		log.Printf("Failed to marshal object data for key: %s, error: %v", key, err)
 		return false
 	}
 
-	storeID, jobID := dataIDs(args)
-	// Always write the main row. Publish additionally copies the same version
-	// to the attached persist layer, when one is attached (a file main
-	// database is already persistent and has no separate persist layer).
-	if err := execDataInsert(ctx, s.SQL["DataInsert"], storeID, jobID, key, ObjJSON); err != nil {
+	if err := s.insertVersion(key, args, ObjJSON, args.Publish); err != nil {
 		log.Printf("Failed to execute statement for key: %s, error: %v", key, err)
 		return false
-	}
-	if args.Publish && s.DbAlias != "" {
-		if err := execDataInsert(ctx, s.SQL["pDataInsert"], storeID, jobID, key, ObjJSON); err != nil {
-			log.Printf("Failed to execute persistent statement for key: %s, error: %v", key, err)
-			return false
-		}
 	}
 	return true
 }
@@ -177,77 +178,18 @@ func marshalStoredObject(obj any) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
-// dataIDs returns the data_id and job_id for a version. A missing store id is
-// generated so repeated saves with the same job id do not collide on
-// PRIMARY KEY(data_id, job_id). The object key is stored separately as meta_key.
-func dataIDs(args types.SetArgs) (storeID, jobID string) {
-	storeID = args.StoreId
-	if storeID == "" {
-		storeID = util.Ulid()
-	}
-	jobID = args.JobId
-	if jobID == "" {
-		jobID = storeID
-	}
-	return storeID, jobID
-}
-
-// execDataInsert inserts one data version. metaKey is the object key, not the
-// schema parent, so GetCurrStoreID(metaKey) can return storeID.
-func execDataInsert(ctx context.Context, stmt *sql.Stmt, storeID, jobID, metaKey string, objJSON []byte) error {
-	if stmt == nil {
-		return fmt.Errorf("data insert statement is not prepared")
-	}
-	sqlRes, err := stmt.ExecContext(ctx, storeID, jobID, metaKey, objJSON)
-	if err != nil {
-		return err
-	}
-	rowsAffected, err := sqlRes.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if rowsAffected < 1 {
-		return fmt.Errorf("data insert affected %d rows", rowsAffected)
-	}
-	return nil
-}
-
 // UpsertData performs an INSERT or UPDATE operation (UPSERT)
 func (s *DBService) UpsertData(key string, args types.SetArgs) bool {
 	defer perf.Track("db.UpsertData")()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
 	ObjJSON, err := marshalStoredObject(args.Object)
 	if err != nil {
 		log.Printf("Failed to marshal object data for key: %s, error: %v", key, err)
 		return false
 	}
 
-	// Use the DataUpsert statement if available, otherwise fall back to DataInsert
-	var stmt *sql.Stmt
-	var ok bool
-	if stmt, ok = s.SQL["DataUpsert"]; !ok {
-		stmt = s.SQL["DataInsert"]
-	}
-
-	storeID, jobID := dataIDs(args)
-	if err := execDataInsert(ctx, stmt, storeID, jobID, key, ObjJSON); err != nil {
+	if err := s.insertVersion(key, args, ObjJSON, args.Publish || s.DbUrl != ""); err != nil {
 		log.Printf("Failed to execute upsert statement for key: %s, error: %v", key, err)
 		return false
-	}
-
-	// Persist to disk if requested
-	if (args.Publish || s.DbUrl != "") && s.DbAlias != "" {
-		var pStmt *sql.Stmt
-		if pStmt, ok = s.SQL["pDataUpsert"]; !ok {
-			pStmt = s.SQL["pDataInsert"]
-		}
-
-		if err := execDataInsert(ctx, pStmt, storeID, jobID, key, ObjJSON); err != nil {
-			log.Printf("Failed to execute persistent upsert statement for key: %s, error: %v", key, err)
-			return false
-		}
 	}
 	return true
 }
@@ -635,6 +577,7 @@ func (s *DBService) Health() map[string]string {
 // If the connection is successfully closed, it returns nil.
 // If an error occurs while closing the connection, it returns the error.
 func (s *DBService) Close() error {
+	s.stopRetention()
 	if s.DbAlias != "" {
 		s.DetachFileDB(s.DbAlias)
 	}

@@ -1,50 +1,63 @@
 package job
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
 	"sync"
+	"time"
 
+	"github.com/cfjello/go-store/internal/database"
 	"github.com/cfjello/go-store/pkg/perf"
-	"github.com/cfjello/go-store/pkg/store"
 	"github.com/cfjello/go-store/pkg/types"
 	"github.com/cfjello/go-store/pkg/util"
 	"github.com/dominikbraun/graph"
 )
 
+// Store is the store interface required by the job service.
+type Store interface {
+	DBService() *database.DBService
+	JobService() *JobService
+	SetNotifier(types.Notifier)
+	IsRegistered(string) bool
+	Register(types.RegisterArgs) (types.MetaData, error)
+	Set(types.SetArgs) (types.MetaData, error)
+	GetMeta(string, ...string) (types.MetaData, error)
+	GetCurrStoreID(string) (string, error)
+	PinVersion(string, string) (func(), error)
+	GetCache(string) (any, bool)
+	UpdMethod() string
+	SetDeps(string, []string) error
+}
+
 type JobService struct {
 	JobGraph graph.Graph[string, types.JobVertex]
-	Store    *store.Store
+	Store    Store
 	mu       sync.Mutex // guards JobGraph; ExecRunGraph uses only local state
 
 	// OnError, when set, receives the error of every failed notification run.
 	// When nil, failures are reported via log.Printf.
 	OnError func(key string, err error)
 
-	runsMu   sync.Mutex           // guards runs and inFlight
-	runs     map[string]*runState // per-key notification run state
-	inFlight int                  // number of active runLoop goroutines
-	idle     sync.Cond            // signalled when inFlight reaches 0; L is runsMu
-	objLocks sync.Map             // node key -> *sync.Mutex serializing updMethod calls
+	runsMu       sync.Mutex           // guards runs and inFlight
+	runs         map[string]*runState // per-key notification run state
+	inFlight     int                  // number of active runLoop goroutines
+	idle         sync.Cond            // signalled when inFlight reaches 0; L is runsMu
+	objLocks     sync.Map             // node key -> *sync.Mutex serializing updMethod calls
+	restockLocks sync.Map
 }
 
-var js *JobService
-
-func NewJobService(store *store.Store) *JobService {
+// NewLocalJobService constructs an unwired service for a store.
+func NewLocalJobService(store Store) *JobService {
 	g := graph.New(func(jv types.JobVertex) string { return jv.Key + "_" + jv.JobId }, graph.Directed(), graph.Acyclic(), graph.PreventCycles())
-	if js != nil {
-		return js
-	} else {
-		js = &JobService{
-			JobGraph: g,
-			Store:    store,
-		}
-		// Register as the store's change notifier so successful Set/Publish
-		// calls enqueue update runs for the objects named in notify lists.
-		store.SetNotifier(js)
-	}
+	return &JobService{JobGraph: g, Store: store}
+}
+
+func NewJobService(store Store) *JobService {
+	js := store.JobService()
+	store.SetNotifier(js)
 	return js
 }
 
@@ -285,14 +298,22 @@ func (js *JobService) RunGraph(rootKey string) (types.RunGraph, error) {
 
 	// Publish the run graph snapshot to the store. UpsertData indexes the row
 	// under jKey (meta_key). The storeId used for later retrieval is the jobId.
+	release, err := js.Store.DBService().HoldVersions(jKey)
+	if err != nil {
+		return types.RunGraph{}, err
+	}
+	defer release()
 	jobId := util.Ulid()
-	if ok := js.Store.DB.UpsertData(jKey, types.SetArgs{
+	if ok := js.Store.DBService().UpsertData(jKey, types.SetArgs{
 		Key:     jKey,
 		StoreId: jobId,
 		JobId:   jobId,
 		Object:  runGraph,
 	}); !ok {
 		return types.RunGraph{}, fmt.Errorf("failed to publish job graph %q", jKey)
+	}
+	if err := js.Store.DBService().RefreshRetention(jKey); err != nil {
+		return types.RunGraph{}, err
 	}
 
 	return runGraph, nil
@@ -309,10 +330,131 @@ func (js *JobService) RunGraph(rootKey string) (types.RunGraph, error) {
 // prevLevel moves to the new branch. The first call (prevLevel == -1) does not
 // wait. A failed lookup or call stops later launches and is returned.
 func (js *JobService) ExecRunGraph(key string) (types.RunGraph, error) {
+	return js.execRunGraph(key, nil)
+}
+
+type restockRequest struct {
+	ctx       context.Context
+	after     int64
+	returned  string
+	hasReturn bool
+}
+
+// Restock runs dirty dependencies and forces the root when no later version
+// already exists. Concurrent requests for the same key are serialized.
+func (js *JobService) Restock(ctx context.Context, key string, after int64) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	value, _ := js.restockLocks.LoadOrStore(key, make(chan struct{}, 1))
+	gate := value.(chan struct{})
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
+	for {
+		_, err := js.Store.DBService().NextOrderedVersion(ctx, key, after)
+		if err == nil {
+			return "", false, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", false, err
+		}
+		release, acquired, err := js.Store.DBService().TryRestockClaim(ctx, key)
+		if err != nil {
+			return "", false, err
+		}
+		if acquired {
+			defer release()
+			break
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return "", false, ctx.Err()
+		}
+	}
+	_, err := js.Store.DBService().NextOrderedVersion(ctx, key, after)
+	if err == nil {
+		return "", false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", false, err
+	}
+	if _, err := js.RunGraph(key); err != nil {
+		return "", false, err
+	}
+	request := &restockRequest{ctx: ctx, after: after}
+	if _, err := js.execRunGraph(key, request); err != nil {
+		return "", false, err
+	}
+	return request.returned, request.hasReturn, nil
+}
+
+func (js *JobService) execRunGraph(key string, request *restockRequest) (types.RunGraph, error) {
 	defer perf.Track("job.ExecRunGraph")()
 	runGraph, err := js.LatestRunGraph(key)
 	if err != nil {
 		return types.RunGraph{}, err
+	}
+	if request != nil {
+		found := false
+		for _, nodeKey := range runGraph.Order {
+			if nodeKey == key {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return types.RunGraph{}, fmt.Errorf("cannot restock fixed object %q", key)
+		}
+	}
+
+	var pinsMu sync.Mutex
+	var releases []func()
+	addRelease := func(release func()) {
+		pinsMu.Lock()
+		releases = append(releases, release)
+		pinsMu.Unlock()
+	}
+	addPin := func(nodeKey, storeID string) error {
+		release, err := js.Store.PinVersion(nodeKey, storeID)
+		if err != nil {
+			return err
+		}
+		addRelease(release)
+		return nil
+	}
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
+	ordered := make(map[string]bool, len(runGraph.Order))
+	for _, nodeKey := range runGraph.Order {
+		ordered[nodeKey] = true
+	}
+	// Fixed nodes and their excluded descendants are still possible inputs.
+	for nodeKey := range runGraph.Nodes {
+		if ordered[nodeKey] {
+			continue
+		}
+		releaseHold, err := js.Store.DBService().HoldVersions(nodeKey)
+		if err != nil {
+			return types.RunGraph{}, fmt.Errorf("failed to protect input %q: %w", nodeKey, err)
+		}
+		id, err := js.Store.GetCurrStoreID(nodeKey)
+		if err == nil {
+			err = addPin(nodeKey, id)
+		}
+		releaseHold()
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return types.RunGraph{}, fmt.Errorf("failed to protect input %q: %w", nodeKey, err)
+		}
 	}
 
 	// prevLevel is the level of the previous node. -1 means the walk has not
@@ -365,9 +507,14 @@ func (js *JobService) ExecRunGraph(key string) (types.RunGraph, error) {
 		}
 		prevLevel = node.Level
 
+		releaseHold, err := js.Store.DBService().HoldVersions(nodeKey)
+		if err != nil {
+			return abort(fmt.Errorf("failed to protect input %q: %w", nodeKey, err))
+		}
 		currStoreID, err := js.Store.GetCurrStoreID(nodeKey)
 		if err != nil {
 			if !errors.Is(err, sql.ErrNoRows) {
+				releaseHold()
 				return abort(fmt.Errorf("failed to get current store ID for %q: %v", nodeKey, err))
 			}
 			// No stored version for this node. It must run; skip isDirty.
@@ -378,15 +525,23 @@ func (js *JobService) ExecRunGraph(key string) (types.RunGraph, error) {
 			if node.Fixed {
 				// Fixed nodes are not re-run. Skip isDirty.
 				node.IsDirty = false
+			} else if request != nil && nodeKey == key {
+				node.IsDirty = true
 			} else {
 				node.IsDirty = js.isDirty(node, runGraph)
 			}
 		}
 		if !node.IsDirty {
+			if err := addPin(nodeKey, currStoreID); err != nil {
+				releaseHold()
+				return abort(fmt.Errorf("failed to protect input %q: %w", nodeKey, err))
+			}
+			releaseHold()
 			continue
 		}
 		obj, ok := js.Store.GetCache(nodeKey)
 		if !ok || obj == nil {
+			releaseHold()
 			return abort(fmt.Errorf("no cached object for dirty node %q", nodeKey))
 		}
 		batch := batches[node.Level]
@@ -394,6 +549,10 @@ func (js *JobService) ExecRunGraph(key string) (types.RunGraph, error) {
 			batch = &levelBatch{}
 			batches[node.Level] = batch
 		}
+		// Update methods do not report the written store ID, and another
+		// writer may publish before we can select it. Keep the key protected
+		// for the run so the actual result cannot be pruned.
+		addRelease(releaseHold)
 		batch.wg.Add(1)
 		go func(batch *levelBatch, obj any, nodeKey string) {
 			defer batch.wg.Done()
@@ -403,10 +562,28 @@ func (js *JobService) ExecRunGraph(key string) (types.RunGraph, error) {
 			mu := js.objLock(nodeKey)
 			mu.Lock()
 			defer mu.Unlock()
-			if err := callNoArgMethod(obj, method); err != nil {
+			if request != nil && nodeKey == key {
+				_, err := js.Store.DBService().NextOrderedVersion(request.ctx, key, request.after)
+				if err == nil {
+					return
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					batch.mu.Lock()
+					if batch.err == nil {
+						batch.err = fmt.Errorf("check newer version of %q: %w", key, err)
+					}
+					batch.mu.Unlock()
+					return
+				}
+			}
+			result, hasResult, err := callAndPin(obj, method, nodeKey, js.Store, addPin)
+			if request != nil && nodeKey == key {
+				request.returned, request.hasReturn = result, hasResult
+			}
+			if err != nil {
 				batch.mu.Lock()
 				if batch.err == nil {
-					batch.err = fmt.Errorf("failed to call %s on dirty node %q: %v", method, nodeKey, err)
+					batch.err = fmt.Errorf("failed to update dirty node %q: %w", nodeKey, err)
 				}
 				batch.mu.Unlock()
 			}
@@ -418,12 +595,35 @@ func (js *JobService) ExecRunGraph(key string) (types.RunGraph, error) {
 	return runGraph, nil
 }
 
+func callAndPin(obj any, method, key string, s Store, addPin func(string, string) error) (string, bool, error) {
+	result, hasResult, err := callNoArgMethodResult(obj, method)
+	if err != nil {
+		return "", false, fmt.Errorf("call %s: %w", method, err)
+	}
+	id, err := s.GetCurrStoreID(key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return result, hasResult, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("get updated version: %w", err)
+	}
+	if err := addPin(key, id); err != nil {
+		return "", false, fmt.Errorf("protect updated version: %w", err)
+	}
+	return result, hasResult, nil
+}
+
 // callNoArgMethod invokes the exported method name on obj with no arguments.
 // A missing method, a method that requires arguments, a panic, or a non-nil
 // error result is a failed call.
 func callNoArgMethod(obj any, name string) (err error) {
+	_, _, err = callNoArgMethodResult(obj, name)
+	return err
+}
+
+func callNoArgMethodResult(obj any, name string) (value string, hasValue bool, err error) {
 	if name == "" {
-		return errors.New("update method name is empty")
+		return "", false, errors.New("update method name is empty")
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -433,10 +633,10 @@ func callNoArgMethod(obj any, name string) (err error) {
 
 	method := reflect.ValueOf(obj).MethodByName(name)
 	if !method.IsValid() {
-		return fmt.Errorf("method %s not found on %T", name, obj)
+		return "", false, fmt.Errorf("method %s not found on %T", name, obj)
 	}
 	if method.Type().NumIn() != 0 {
-		return fmt.Errorf("method %s on %T requires %d arguments", name, obj, method.Type().NumIn())
+		return "", false, fmt.Errorf("method %s on %T requires %d arguments", name, obj, method.Type().NumIn())
 	}
 	for _, result := range method.Call(nil) {
 		if result.Kind() == reflect.Interface && result.IsNil() {
@@ -446,10 +646,13 @@ func callNoArgMethod(obj any, name string) (err error) {
 			continue
 		}
 		if callErr, ok := result.Interface().(error); ok && callErr != nil {
-			return callErr
+			return "", false, callErr
+		}
+		if str, ok := result.Interface().(string); ok && !hasValue {
+			value, hasValue = str, true
 		}
 	}
-	return nil
+	return value, hasValue, nil
 }
 
 // isDirty reports whether a node must re-run. A leaf is dirty when it is older

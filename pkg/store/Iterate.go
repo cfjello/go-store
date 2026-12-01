@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
 	"sort"
 	"sync"
+
+	"github.com/cfjello/go-store/internal/database"
 )
 
 // ErrClosed is returned from Err after Close. Next then reports no element.
@@ -33,8 +36,7 @@ type Element struct {
 //
 // Provide Key, StoreID, or both. An empty StoreID binds the latest row for Key
 // (the highest store id). An empty Key is resolved from StoreID. Restock, when
-// set, calls the cached object's update method after the current collection is
-// exhausted.
+// set, follows existing continuations before running a dependency-aware job.
 type OpenOpts struct {
 	Key     string
 	StoreID string
@@ -48,11 +50,14 @@ type OpenOpts struct {
 // Next is a shared pull. The position and the overall counter live in the
 // iterator. Pass the pointer; copying the struct is not safe.
 type Iter struct {
-	store   *Store
-	key     string
-	jobID   string
-	storeID string
-	restock bool
+	store          *Store
+	key            string
+	jobID          string
+	storeID        string
+	restock        bool
+	releaseVersion func()
+	cursor         int64
+	versionRange   *database.VersionRange
 
 	mu      sync.Mutex
 	elems   []any
@@ -68,21 +73,70 @@ func (s *Store) OpenIter(opts OpenOpts) (*Iter, error) {
 	if s == nil {
 		return nil, errors.New("store: nil store")
 	}
+	var releaseHold func()
+	var releaseVersion func()
+	if opts.Key != "" {
+		var err error
+		releaseHold, err = s.DB.HoldVersions(opts.Key)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseHold()
+	} else if opts.StoreID != "" && opts.StoreID != s.InitStoreId {
+		_, release, err := s.DB.PinVersion("", opts.StoreID)
+		if err != nil {
+			return nil, err
+		}
+		releaseVersion = release
+	}
 	key, storeID, err := s.resolveIterTarget(opts.Key, opts.StoreID)
 	if err != nil {
+		if releaseVersion != nil {
+			releaseVersion()
+		}
 		return nil, err
+	}
+	if releaseVersion == nil {
+		_, releaseVersion, err = s.DB.PinVersion(key, storeID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	elems, err := s.loadElems(key, storeID)
 	if err != nil {
+		releaseVersion()
 		return nil, err
 	}
+	var cursor int64
+	var versionRange *database.VersionRange
+	if opts.Restock {
+		if releaseHold == nil {
+			releaseHold, err = s.DB.HoldVersions(key)
+			if err != nil {
+				releaseVersion()
+				return nil, err
+			}
+			defer releaseHold()
+		}
+		cursor, err = s.DB.VersionSequence(context.Background(), key, storeID)
+		if err == nil {
+			versionRange, err = s.DB.OpenVersionRange(key, cursor)
+		}
+		if err != nil {
+			releaseVersion()
+			return nil, err
+		}
+	}
 	return &Iter{
-		store:   s,
-		key:     key,
-		jobID:   opts.JobID,
-		storeID: storeID,
-		restock: opts.Restock,
-		elems:   elems,
+		store:          s,
+		key:            key,
+		jobID:          opts.JobID,
+		storeID:        storeID,
+		restock:        opts.Restock,
+		elems:          elems,
+		releaseVersion: releaseVersion,
+		cursor:         cursor,
+		versionRange:   versionRange,
 	}, nil
 }
 
@@ -119,9 +173,18 @@ func (it *Iter) Next(ctx context.Context) (Element, bool) {
 		if err := ctx.Err(); err != nil {
 			return Element{}, false
 		}
-		if err := it.restockLocked(); err != nil {
+		if err := it.restockLocked(ctx); err != nil {
+			if ctx.Err() != nil {
+				return Element{}, false
+			}
 			if errors.Is(err, errRestockDone) {
 				it.restock = false
+				if it.versionRange != nil {
+					if err := it.versionRange.Close(); err != nil {
+						it.err = err
+					}
+					it.versionRange = nil
+				}
 				return Element{}, false
 			}
 			it.err = err
@@ -196,6 +259,15 @@ func (it *Iter) Close() error {
 	}
 	it.closed = true
 	it.err = ErrClosed
+	if it.releaseVersion != nil {
+		it.releaseVersion()
+		it.releaseVersion = nil
+	}
+	if it.versionRange != nil {
+		err := it.versionRange.Close()
+		it.versionRange = nil
+		return err
+	}
 	return nil
 }
 
@@ -253,88 +325,63 @@ func (s *Store) loadElems(key, storeID string) ([]any, error) {
 	return elementsOf(unwrap(s.storedPayload(dest))), nil
 }
 
-// restockLocked replaces the bound object with the store id returned by the
-// cached object's update method. yielded is left unchanged. The method must not
-// call Next on this iterator: Next holds the iterator lock across the call.
-func (it *Iter) restockLocked() error {
+// restockLocked binds the next continuation, running a job if necessary.
+// Update methods must not call Next on this iterator while its lock is held.
+func (it *Iter) restockLocked(ctx context.Context) error {
 	if it.store == nil {
 		return errors.New("store: nil store")
 	}
-	cached, ok := it.store.GetCache(it.key)
-	if !ok || cached == nil {
-		return fmt.Errorf("store: no cached object for %q", it.key)
+	row, err := it.store.DB.NextOrderedVersion(ctx, it.key, it.cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		result, hasResult, jobErr := it.store.JobService().Restock(ctx, it.key, it.cursor)
+		if jobErr != nil {
+			return jobErr
+		}
+		row, err = it.store.DB.NextOrderedVersion(ctx, it.key, it.cursor)
+		if errors.Is(err, sql.ErrNoRows) {
+			if hasResult && result == it.storeID {
+				return fmt.Errorf("store: iterator %q: %w", it.key, ErrRestock)
+			}
+			if hasResult && result != "" {
+				return fmt.Errorf("store: restock for %q returned %q without creating a newer version", it.key, result)
+			}
+			return errRestockDone
+		}
 	}
-	newID, err := callUpdate(cached, it.store.UpdMethod())
+	if err != nil {
+		return fmt.Errorf("store: find continuation for %q: %w", it.key, err)
+	}
+	_, releaseVersion, err := it.store.DB.PinVersion(it.key, row.DataID)
 	if err != nil {
 		return err
 	}
-	if newID == "" {
-		return errRestockDone
-	}
-	if newID == it.storeID {
-		return fmt.Errorf("store: iterator %q: %w", it.key, ErrRestock)
-	}
-	elems, err := it.store.loadElems(it.key, newID)
+	elems, err := it.store.loadElems(it.key, row.DataID)
 	if err != nil {
+		releaseVersion()
 		return err
 	}
-	it.storeID = newID
+	if err := it.versionRange.Advance(ctx, row.Sequence); err != nil {
+		releaseVersion()
+		return err
+	}
+	if it.releaseVersion != nil {
+		it.releaseVersion()
+	}
+	it.releaseVersion = releaseVersion
+	it.storeID = row.DataID
+	it.cursor = row.Sequence
 	it.elems = elems
 	it.pos = 0
 	if len(elems) == 0 {
-		return errRestockDone
+		_, err := it.store.DB.NextOrderedVersion(ctx, it.key, it.cursor)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errRestockDone
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return nil
-}
-
-// callUpdate invokes the exported no-argument method name on obj. A string
-// result is the new store id. An empty string means there is nothing further
-// to read. A non-nil error result fails the call. A method that returns neither
-// a string nor an error does not satisfy the restock contract.
-func callUpdate(obj any, name string) (storeID string, err error) {
-	if obj == nil {
-		return "", errors.New("store: no object to update")
-	}
-	if name == "" {
-		return "", errors.New("store: update method name is empty")
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("%s panicked: %v", name, r)
-		}
-	}()
-
-	method := reflect.ValueOf(obj).MethodByName(name)
-	if !method.IsValid() {
-		return "", fmt.Errorf("method %s not found on %T", name, obj)
-	}
-	if method.Type().NumIn() != 0 {
-		return "", fmt.Errorf("method %s on %T requires %d arguments", name, obj, method.Type().NumIn())
-	}
-	var found bool
-	for _, result := range method.Call(nil) {
-		if !result.IsValid() || !result.CanInterface() {
-			continue
-		}
-		if result.Kind() == reflect.Interface && result.IsNil() {
-			continue
-		}
-		switch v := result.Interface().(type) {
-		case error:
-			if v != nil {
-				return "", v
-			}
-		case string:
-			if !found {
-				storeID = v
-				found = true
-			}
-		}
-	}
-	if !found {
-		return "", fmt.Errorf("method %s on %T did not return a store id", name, obj)
-	}
-	return storeID, nil
 }
 
 func allocLike(sample any) any {

@@ -14,9 +14,7 @@ import (
 // named in the changed object's notify list. The job package registers its
 // JobService as the store's Notifier via SetNotifier, which lets the store
 // trigger job flows without importing the job package (an import cycle).
-type Notifier interface {
-	Notify(key string) error
-}
+type Notifier = types.Notifier
 
 // SetNotifier registers the notifier that receives change notifications.
 // Call once during setup, before serving traffic; passing nil disables

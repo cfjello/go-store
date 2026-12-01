@@ -29,7 +29,7 @@ func newTestJobService(t *testing.T) *job.JobService {
 }
 
 // registerKeys registers the given keys as runnable objects without dependencies.
-func registerKeys(t *testing.T, s *store.Store, keys ...string) {
+func registerKeys(t *testing.T, s job.Store, keys ...string) {
 	t.Helper()
 	for _, key := range keys {
 		if _, err := s.Register(types.RegisterArgs{Key: key, Object: &graphObj{}}); err != nil {
