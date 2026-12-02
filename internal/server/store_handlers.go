@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
+	"github.com/cfjello/go-store/pkg/store"
 	"github.com/cfjello/go-store/pkg/types"
 )
 
@@ -81,9 +83,8 @@ func (s *Server) listKeysHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // registerObjectHandler serves POST /store/objects. HTTP-registered objects
-// are plain JSON: they carry no Go update method (Register forces them Fixed)
-// and no struct tags, so Check is forced off; type-shape checking still
-// applies to their writes when requested per call.
+// are plain JSON: they carry no Go update method (RegisterRaw forces them
+// Fixed) and no struct tags, so Check is forced off.
 func (s *Server) registerObjectHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.requireWrites(w) {
 		return
@@ -101,6 +102,10 @@ func (s *Server) registerObjectHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "already_registered", "an object with this key is already registered")
 		return
 	}
+	if len(req.Object) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "object is required")
+		return
+	}
 	var obj any
 	if len(req.Object) > 0 {
 		if err := json.Unmarshal(req.Object, &obj); err != nil {
@@ -108,7 +113,7 @@ func (s *Server) registerObjectHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	meta, err := s.store.Register(types.RegisterArgs{
+	meta, err := s.store.RegisterRaw(types.RegisterArgs{
 		Key:       req.Key,
 		ParentKey: req.SchemaKey,
 		Object:    obj,
@@ -178,12 +183,13 @@ func (s *Server) setObjectHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_check", "check must be one of none, check, skip")
 		return
 	}
-	var data any
-	if len(req.Data) > 0 {
-		if err := json.Unmarshal(req.Data, &data); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_body", "data is not valid JSON")
-			return
-		}
+	if len(req.Data) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "data is required")
+		return
+	}
+	data, ok := s.decodePayload(w, key, req.Data)
+	if !ok {
+		return
 	}
 	meta, err := s.store.Set(types.SetArgs{
 		Key:       key,
@@ -218,18 +224,33 @@ func (s *Server) publishObjectHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "object is not registered")
 		return
 	}
-	var data any
-	if len(req.Data) > 0 {
-		if err := json.Unmarshal(req.Data, &data); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_body", "data is not valid JSON")
-			return
-		}
+	if len(req.Data) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "data is required")
+		return
+	}
+	data, ok := s.decodePayload(w, key, req.Data)
+	if !ok {
+		return
 	}
 	if !s.store.Publish(types.SetArgs{Key: key, Object: data, JobId: req.JobID}) {
 		writeError(w, http.StatusInternalServerError, "internal", "the publish operation failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"published": key})
+}
+
+func (s *Server) decodePayload(w http.ResponseWriter, key string, data json.RawMessage) (any, bool) {
+	value, err := s.store.DecodePayload(key, data)
+	if err != nil {
+		var decodeErr *store.PayloadDecodeError
+		if errors.As(err, &decodeErr) {
+			writeError(w, http.StatusBadRequest, "invalid_body", "data is not valid for the registered payload")
+		} else {
+			storeError(w, err)
+		}
+		return nil, false
+	}
+	return value, true
 }
 
 // deleteObjectHandler serves DELETE /store/objects/{key}: a soft delete.
@@ -312,6 +333,10 @@ func (s *Server) patchMetaHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Fixed != nil && *req.Fixed != meta.Fixed {
+		if meta.Raw && !*req.Fixed {
+			writeError(w, http.StatusConflict, "fixed_immutable", "raw objects cannot be made runnable")
+			return
+		}
 		if meta.Init {
 			writeError(w, http.StatusConflict, "fixed_immutable", "cannot change fixed on an initialized object")
 			return

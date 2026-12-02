@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
@@ -10,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/cfjello/go-store/internal/database"
+	"github.com/cfjello/go-store/pkg/job"
 )
 
 // ErrClosed is returned from Err after Close. Next then reports no element.
@@ -25,23 +25,26 @@ var errRestockDone = errors.New("restock finished")
 // store id that produced it, and resets to 0 when restock binds a new store id.
 // Overall counts every element this iterator has yielded and does not reset.
 // StoreID is the row the element came from, so a later restock does not change it.
-type Element struct {
-	Value   any
-	Local   int
-	Overall int
-	StoreID string
-}
+type Element = job.Element
 
 // OpenOpts opens an iterator over one registered object.
 //
 // Provide Key, StoreID, or both. An empty StoreID binds the latest row for Key
 // (the highest store id). An empty Key is resolved from StoreID. Restock, when
 // set, follows existing continuations before running a dependency-aware job.
+// PrefetchPercent enables one asynchronous next-batch fetch at 1-100 percent
+// remaining; zero disables prefetch.
 type OpenOpts struct {
-	Key     string
-	StoreID string
-	JobID   string
-	Restock bool
+	Key             string
+	StoreID         string
+	JobID           string
+	Restock         bool
+	PrefetchPercent int
+}
+
+// OpenSwarmIterator implements the iterator provider used by job swarms.
+func (s *Store) OpenSwarmIterator(opts job.SwarmConfig) (job.SwarmIterator, error) {
+	return s.OpenIter(OpenOpts{Key: opts.SourceKey, StoreID: opts.StoreID, Restock: opts.Restock, PrefetchPercent: opts.PrefetchPercent})
 }
 
 // Iter walks one stored object. A slice, array, or map is a collection of
@@ -59,12 +62,13 @@ type Iter struct {
 	cursor         int64
 	versionRange   *database.VersionRange
 
-	mu      sync.Mutex
-	elems   []any
-	pos     int
-	yielded int
-	closed  bool
-	err     error
+	mu       sync.Mutex
+	elems    []any
+	pos      int
+	yielded  int
+	closed   bool
+	err      error
+	prefetch *iterPrefetch
 }
 
 // OpenIter walks the registered object selected by opts. The returned pointer
@@ -72,6 +76,12 @@ type Iter struct {
 func (s *Store) OpenIter(opts OpenOpts) (*Iter, error) {
 	if s == nil {
 		return nil, errors.New("store: nil store")
+	}
+	if opts.PrefetchPercent < 0 || opts.PrefetchPercent > 100 {
+		return nil, errors.New("store: prefetch percent must be between 0 and 100")
+	}
+	if opts.PrefetchPercent != 0 && !opts.Restock {
+		return nil, errors.New("store: prefetch requires restock")
 	}
 	var releaseHold func()
 	var releaseVersion func()
@@ -127,7 +137,7 @@ func (s *Store) OpenIter(opts OpenOpts) (*Iter, error) {
 			return nil, err
 		}
 	}
-	return &Iter{
+	it := &Iter{
 		store:          s,
 		key:            key,
 		jobID:          opts.JobID,
@@ -137,7 +147,12 @@ func (s *Store) OpenIter(opts OpenOpts) (*Iter, error) {
 		releaseVersion: releaseVersion,
 		cursor:         cursor,
 		versionRange:   versionRange,
-	}, nil
+	}
+	if opts.Restock {
+		ctx, cancel := context.WithCancel(context.Background())
+		it.prefetch = &iterPrefetch{percent: opts.PrefetchPercent, ctx: ctx, cancel: cancel, closed: make(chan struct{}), closeDone: make(chan struct{})}
+	}
+	return it, nil
 }
 
 // Next returns the next element. The caller casts Element.Value. Local is the
@@ -151,46 +166,30 @@ func (it *Iter) Next(ctx context.Context) (Element, bool) {
 		ctx = context.Background()
 	}
 	it.mu.Lock()
-	defer it.mu.Unlock()
-	for {
-		if it.closed || it.err != nil {
-			return Element{}, false
-		}
-		if it.pos < len(it.elems) {
-			el := Element{
-				Value:   it.elems[it.pos],
-				Local:   it.pos,
-				Overall: it.yielded,
-				StoreID: it.storeID,
-			}
-			it.pos++
-			it.yielded++
-			return el, true
-		}
-		if !it.restock {
-			return Element{}, false
-		}
-		if err := ctx.Err(); err != nil {
-			return Element{}, false
-		}
-		if err := it.restockLocked(ctx); err != nil {
-			if ctx.Err() != nil {
-				return Element{}, false
-			}
-			if errors.Is(err, errRestockDone) {
-				it.restock = false
-				if it.versionRange != nil {
-					if err := it.versionRange.Close(); err != nil {
-						it.err = err
-					}
-					it.versionRange = nil
-				}
-				return Element{}, false
-			}
-			it.err = err
-			return Element{}, false
-		}
+	if it.closed || it.err != nil {
+		it.mu.Unlock()
+		return Element{}, false
 	}
+	if it.pos < len(it.elems) {
+		el := Element{
+			Value:   it.elems[it.pos],
+			Local:   it.pos,
+			Overall: it.yielded,
+			StoreID: it.storeID,
+		}
+		it.pos++
+		it.yielded++
+		if p := it.prefetch; p != nil && p.percent != 0 {
+			it.maybePrefetchLocked(ctx, p.percent)
+		}
+		it.mu.Unlock()
+		return el, true
+	}
+	it.mu.Unlock()
+	if it.prefetch != nil {
+		return it.nextPrefetched(ctx)
+	}
+	return Element{}, false
 }
 
 // Count returns how many elements Next has yielded. It does not reset on restock.
@@ -246,11 +245,14 @@ func (it *Iter) Err() error {
 	return it.err
 }
 
-// Close marks the iterator finished. A Next blocked on the mutex observes
-// ErrClosed once it runs. A second call is a no-op.
+// Close marks the iterator finished and wakes waiters. It waits for any
+// in-flight restock to finish and release its resources.
 func (it *Iter) Close() error {
 	if it == nil {
 		return errors.New("store: nil iterator")
+	}
+	if it.prefetch != nil {
+		return it.closePrefetched()
 	}
 	it.mu.Lock()
 	defer it.mu.Unlock()
@@ -315,73 +317,28 @@ func (s *Store) requireLive(key string) error {
 
 func (s *Store) loadElems(key, storeID string) ([]any, error) {
 	cached, ok := s.GetCache(key)
-	if !ok || cached == nil {
+	meta, err := s.GetMeta(key)
+	if err != nil {
+		return nil, err
+	}
+	if !meta.Raw && !ok {
 		return nil, fmt.Errorf("store: no cached object for %q", key)
 	}
 	dest := allocLike(cached)
+	if !meta.Raw {
+		t, err := s.registeredPayloadType(key)
+		if err != nil {
+			return nil, err
+		}
+		dest = reflect.New(t).Interface()
+	}
+	if err := validateIteratorDataType(reflect.TypeOf(dest).Elem()); err != nil {
+		return nil, fmt.Errorf("store: iterator for %q: %w", key, err)
+	}
 	if _, err := s.Get(storeID, key, dest); err != nil {
 		return nil, fmt.Errorf("store: value %q store id %q: %w", key, storeID, err)
 	}
-	return elementsOf(unwrap(s.storedPayload(dest))), nil
-}
-
-// restockLocked binds the next continuation, running a job if necessary.
-// Update methods must not call Next on this iterator while its lock is held.
-func (it *Iter) restockLocked(ctx context.Context) error {
-	if it.store == nil {
-		return errors.New("store: nil store")
-	}
-	row, err := it.store.DB.NextOrderedVersion(ctx, it.key, it.cursor)
-	if errors.Is(err, sql.ErrNoRows) {
-		result, hasResult, jobErr := it.store.JobService().Restock(ctx, it.key, it.cursor)
-		if jobErr != nil {
-			return jobErr
-		}
-		row, err = it.store.DB.NextOrderedVersion(ctx, it.key, it.cursor)
-		if errors.Is(err, sql.ErrNoRows) {
-			if hasResult && result == it.storeID {
-				return fmt.Errorf("store: iterator %q: %w", it.key, ErrRestock)
-			}
-			if hasResult && result != "" {
-				return fmt.Errorf("store: restock for %q returned %q without creating a newer version", it.key, result)
-			}
-			return errRestockDone
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("store: find continuation for %q: %w", it.key, err)
-	}
-	_, releaseVersion, err := it.store.DB.PinVersion(it.key, row.DataID)
-	if err != nil {
-		return err
-	}
-	elems, err := it.store.loadElems(it.key, row.DataID)
-	if err != nil {
-		releaseVersion()
-		return err
-	}
-	if err := it.versionRange.Advance(ctx, row.Sequence); err != nil {
-		releaseVersion()
-		return err
-	}
-	if it.releaseVersion != nil {
-		it.releaseVersion()
-	}
-	it.releaseVersion = releaseVersion
-	it.storeID = row.DataID
-	it.cursor = row.Sequence
-	it.elems = elems
-	it.pos = 0
-	if len(elems) == 0 {
-		_, err := it.store.DB.NextOrderedVersion(ctx, it.key, it.cursor)
-		if errors.Is(err, sql.ErrNoRows) {
-			return errRestockDone
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return elementsOf(unwrap(dest)), nil
 }
 
 func allocLike(sample any) any {

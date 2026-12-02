@@ -49,7 +49,7 @@ Four data tables are created in both the main and the attached schema:
 | Table | Contents |
 |---|---|
 | `meta` | One row per registered key: `meta_key`, `meta_parent_id` (the schema/parent key), `meta_json` (the `types.MetaData` document). |
-| `data` | One row per object version: `data_id` (the store ID, a ULID), `meta_key`, `job_id`, `data_json` (the marshaled payload: the object's `data` field when present, otherwise the whole object). Primary key `(data_id, job_id)`. |
+| `data` | One row per object version: `data_id` (the store ID, a ULID), `meta_key`, `job_id`, `data_json` (the complete marshaled payload). Primary key `(data_id, job_id)`. |
 | `graph` | Stored dependency/run graphs, keyed by `graph_id`. |
 | `job` | Job definitions, keyed by `(job_id, meta_key)`. |
 

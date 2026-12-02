@@ -71,6 +71,18 @@ type CoffeeMakerModel struct {
 	UpdatedAt        time.Time    `json:"updated_at"`
 }
 
+type coffeeMakerPayload struct {
+	data CoffeeMakerModel
+}
+
+func (p *coffeeMakerPayload) Get() CoffeeMakerModel { return p.data }
+func (p *coffeeMakerPayload) Set(v CoffeeMakerModel) error {
+	p.data = v
+	return nil
+}
+
+var _ store.PayloadObject[CoffeeMakerModel] = (*coffeeMakerPayload)(nil)
+
 // Main coffee maker implementation
 type StoredCoffeeMaker struct {
 	dataStore *store.Store
@@ -113,7 +125,7 @@ func NewStoredCoffeeMaker(dataStore *store.Store, id, brand, model string) (*Sto
 	if !dataStore.IsRegistered(id) {
 		instArgs := types.RegisterArgs{
 			Key:       id,
-			Object:    coffeeMaker,
+			Object:    &coffeeMakerPayload{data: *coffeeMaker},
 			Init:      true,
 			Check:     true,
 			ParentKey: "CoffeeMaker",
@@ -126,7 +138,7 @@ func NewStoredCoffeeMaker(dataStore *store.Store, id, brand, model string) (*Sto
 	// Store the initial model
 	setArgs := types.SetArgs{
 		Key:     id,
-		Object:  coffeeMaker,
+		Object:  *coffeeMaker,
 		JobId:   util.Ulid(),
 		Check:   types.CheckOn,
 		Publish: true,
@@ -145,6 +157,11 @@ func NewStoredCoffeeMaker(dataStore *store.Store, id, brand, model string) (*Sto
 
 // Load existing coffee maker from store
 func LoadStoredCoffeeMaker(dataStore *store.Store, id string) (*StoredCoffeeMaker, error) {
+	if _, ok := dataStore.GetCache(id); !ok {
+		if err := dataStore.Bind(id, &coffeeMakerPayload{}); err != nil {
+			return nil, fmt.Errorf("failed to bind coffee maker %s: %w", id, err)
+		}
+	}
 	var model CoffeeMakerModel
 	_, err := dataStore.Get("", id, &model)
 	if err != nil {
@@ -163,7 +180,7 @@ func (cm *StoredCoffeeMaker) save() error {
 
 	setArgs := types.SetArgs{
 		Key:     cm.model.ID,
-		Object:  cm.model,
+		Object:  *cm.model,
 		JobId:   util.Ulid(),
 		Check:   types.CheckOn,
 		Publish: true,
@@ -434,7 +451,7 @@ func registerCoffeeMakerSchema(dataStore *store.Store) error {
 		ParentKey: "CoffeeMaker",
 	}
 
-	_, err := dataStore.Register(regArgs)
+	_, err := dataStore.RegisterRaw(regArgs)
 	return err
 }
 

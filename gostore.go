@@ -22,17 +22,35 @@ import (
 )
 
 type (
-	Store       = store.Store
-	Notifier    = store.Notifier
-	OpenOpts    = store.OpenOpts
-	Iter        = store.Iter
-	Element     = store.Element
-	Version     = store.Version
-	VersionIter = store.VersionIter
-	JobService  = job.JobService
-	Status      = job.Status
-	RunStatus   = job.RunStatus
+	Store                = store.Store
+	Notifier             = store.Notifier
+	OpenOpts             = store.OpenOpts
+	Iter                 = store.Iter
+	Element              = store.Element
+	Version              = store.Version
+	VersionIter          = store.VersionIter
+	JobService           = job.JobService
+	Status               = job.Status
+	RunStatus            = job.RunStatus
+	SwarmConfig          = job.SwarmConfig
+	SwarmElement         = job.Element
+	SwarmObject          = job.SwarmObject
+	SwarmInstance        = job.SwarmInstance
+	SwarmFailureReporter = job.SwarmFailureReporter
+	SwarmSummary         = job.SwarmSummary
 )
+
+type PayloadObject[T any] = store.PayloadObject[T]
+type TypedVersion[T any] = store.TypedVersion[T]
+type TypedVersionIter[T any] = store.TypedVersionIter[T]
+
+func GetTyped[T any](s *Store, storeID, key string) (T, error) {
+	return store.GetTyped[T](s, storeID, key)
+}
+
+func OpenTypedVersionIter[T any](s *Store, key string) (*TypedVersionIter[T], error) {
+	return store.OpenTypedVersionIter[T](s, key)
+}
 
 var (
 	ErrClosed  = store.ErrClosed

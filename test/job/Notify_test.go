@@ -26,7 +26,9 @@ type ntfyObj struct {
 	onCall  func()
 }
 
-func (o *ntfyObj) SetData() error {
+func (o *ntfyObj) Get() struct{}        { return o.Data }
+func (o *ntfyObj) Set(v struct{}) error { o.Data = v; return nil }
+func (o *ntfyObj) Upd() error {
 	o.mu.Lock()
 	o.calls++
 	first := o.calls == 1
@@ -316,7 +318,7 @@ func TestNotifyStaticTargetIsSkipped(t *testing.T) {
 
 	// No SetData method → registered as Fixed static data and omitted from the
 	// run graph, so the notify-driven run must not fail.
-	if _, err := s.Register(types.RegisterArgs{Key: "n8-static", Object: &struct{}{}}); err != nil {
+	if _, err := s.RegisterRaw(types.RegisterArgs{Key: "n8-static", Object: &struct{}{}}); err != nil {
 		t.Fatalf("register static: %v", err)
 	}
 	if _, err := s.Register(types.RegisterArgs{Key: "n8-src", Object: &ntfyObj{}, NotifyTo: types.NotifyList{"n8-static"}}); err != nil {

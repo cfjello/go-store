@@ -81,8 +81,8 @@ what makes each function expensive or active.
 
 | Name | Why it is worth monitoring |
 |---|---|
-| `store.Set` | The primary write path: ULID generation, `GetMeta` read, optional validation, `storedPayload` reflection, JSON marshal + SQLite write, notify fan-out |
-| `store.Register` | Reflection-heavy: `dynReflect.BuildTypeInfo` walks the payload type (data field or whole static object); also `SetMeta` + conditional `SetData` writes |
+| `store.Set` | The primary write path: payload type checking, optional validation, JSON marshal + SQLite write, and notify fan-out |
+| `store.Register` | Reflection-heavy: `dynReflect.BuildTypeInfo` walks the declared payload type; also `SetMeta` + conditional `SetData` writes |
 | `store.Get` | `GetCurrStoreID` lookup plus `DB.GetData` (SQLite read + JSON unmarshal) |
 | `store.Publish` | DB write plus metadata lookup and notification |
 | `store.GetMeta` / `store.SetMeta` | The hottest wrappers — called by `IsRegistered`, `withMetaDeps`, `withMetaNotify`, and the job package's graph builders |

@@ -11,25 +11,26 @@ type setDataObj struct {
 	err   error
 }
 
-func (o *setDataObj) SetData() error {
+func (o *setDataObj) Upd() error {
 	o.calls++
 	return o.err
 }
 
-func (o *setDataObj) WithArg(n int) {}
+func (o *setDataObj) WithArg(n int)     {}
+func (o *setDataObj) WrongResult() bool { return false }
 
 func TestCallNoArgMethod(t *testing.T) {
 	okObj := &setDataObj{}
-	if err := callNoArgMethod(okObj, "SetData"); err != nil {
-		t.Fatalf("SetData: %v", err)
+	if err := callNoArgMethod(okObj, "Upd"); err != nil {
+		t.Fatalf("Upd: %v", err)
 	}
 	if okObj.calls != 1 {
-		t.Fatalf("SetData calls = %d, want 1", okObj.calls)
+		t.Fatalf("Upd calls = %d, want 1", okObj.calls)
 	}
 
 	failObj := &setDataObj{err: errors.New("update failed")}
-	if err := callNoArgMethod(failObj, "SetData"); err == nil || err.Error() != "update failed" {
-		t.Fatalf("SetData error = %v, want update failed", err)
+	if err := callNoArgMethod(failObj, "Upd"); err == nil || err.Error() != "update failed" {
+		t.Fatalf("Upd error = %v, want update failed", err)
 	}
 
 	if err := callNoArgMethod(okObj, "Missing"); err == nil {
@@ -37,5 +38,8 @@ func TestCallNoArgMethod(t *testing.T) {
 	}
 	if err := callNoArgMethod(okObj, "WithArg"); err == nil {
 		t.Fatal("expected a method that requires arguments to fail")
+	}
+	if err := callNoArgMethod(okObj, "WrongResult"); err == nil {
+		t.Fatal("expected a method with a non-error result to fail")
 	}
 }

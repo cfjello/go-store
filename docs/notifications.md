@@ -27,7 +27,7 @@ package — updating its dependencies leaves-first and finally itself.
   - a non-leaf is dirty when any child's store ID is newer than its own.
 
   Dirty nodes are updated by calling the store's `updMethod` (default
-  `SetData`) on the cached object, concurrently per level, waiting for deeper
+  `Upd`) on the cached object, concurrently per level, waiting for deeper
   levels before moving up a branch.
 
 Notifications add the missing trigger: an object that received new data tells
@@ -182,7 +182,7 @@ Race conditions considered:
 |---|---|
 | Notification during an in-flight run for the same key | Coalesced into a single pending re-run; never more than one running + one queued run per key |
 | Notification arriving exactly as `runLoop` decides to exit | Both transitions hold `runsMu`: either the notifier sees `running` and sets `pending` (re-run happens), or it sees no state and starts a fresh run. No notification is lost |
-| Two notified roots share dependency nodes; their `ExecRunGraph` calls overlap | `ExecRunGraph` acquires a per-object mutex around every `updMethod` call, so an object's update method never runs concurrently with itself, across all runs. Locks are held one at a time, never nested — no deadlock |
+| Two notified roots share dependency nodes; their `ExecRunGraph` calls overlap | `ExecRunGraph` serializes updates per object key. Nested restock jobs can still create wait cycles; swarm restock waits are tracked and detected, but arbitrary application waits cannot be detected. |
 | Dependencies changed after the last published snapshot | Every triggered run rebuilds the graph (`RunGraph`) before executing it, so runs always reflect current `DependsOn` metadata and current store IDs |
 | `Set` from many goroutines at once | Notification emission is a non-blocking enqueue under `runsMu`; the store path stays lock-free apart from that |
 | Target unregistered between configuration and notification | `Notify` fails fast (logged by the store); a target unregistered mid-run makes `RunGraph` fail and the error is reported via `OnError`/`log` |
@@ -215,7 +215,7 @@ Worked example — `A` depends on `B`; `A` notifies `B` and `B` notifies `A`:
   store ID equals its root store ID → clean → nothing runs → no notify.
   Done.
 - `Set(B)` → notify `A` → run `A`'s graph `{B, A}`: `B` is newer than `A` →
-  `A` dirty → `A.SetData()` runs and (typically) writes `A` → notify `B` →
+  `A` dirty → `A.Upd()` runs and (typically) writes `A` → notify `B` →
   run `B`: clean → Done.
 
 So the user's reasoning is correct: **the flow runs only while new data

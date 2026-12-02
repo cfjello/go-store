@@ -51,6 +51,12 @@ Each `Element` carries:
 | `StoreID` | The row this element came from. |
 
 `Next` is a shared pull: concurrent callers each consume distinct elements — position and counters live in the iterator.
+To run a configurable worker pool as part of a registered object's job, see
+[Swarms](jobs_user_guide.md#swarms-process-a-shared-iterator-in-a-job).
+
+Iterator payloads use ordinary JSON data only: custom JSON/text codecs (including
+`time.Time`) and unsupported types are rejected. Nested maps, slices, and
+pointers are decoded into fresh data. Regular store reads are unchanged.
 
 ## Restock: follow a live object
 
@@ -61,9 +67,16 @@ it, err := s.OpenIter(store.OpenOpts{Key: "feed-1", Restock: true})
 ```
 
 - Existing continuations are consumed in insertion order before any new work starts.
-- When none exists, a job updates dirty dependencies and calls the object's update method (`SetData` by default). The job service is created automatically and the dependency graph is refreshed.
+- When none exists, a job updates dirty dependencies and calls the object's `Upd() error` method. The job service is created automatically and the dependency graph is refreshed.
 - If the job creates no version, iteration ends cleanly; an update error is reported by `Err()`.
 - `Local` resets to 0 on the new row; `Overall` keeps counting.
+- Restock runs outside the iterator mutex. Waiting callers resume on the same iterator after the batch switch.
+
+Optionally set `PrefetchPercent: 20` to start fetching the next continuation
+when at most 20% of the current batch remains. Prefetch is disabled by default,
+requires `Restock`, and holds at most one next batch. It can publish the next
+version early; a fetch error is reported only after the current batch is handed
+out.
 
 ## Iterate complete versions
 
@@ -87,6 +100,8 @@ if err := versions.Err(); err != nil {
 
 Each value is a detached, typed copy of the complete stored payload. The iterator is live: after a clean end, call `Next` again to see later writes. Close it to release protection of the current and unread versions. Already-pruned versions cannot be recovered.
 
+Use `store.OpenTypedVersionIter[T](s, key)` for a `T` value instead of `any`. For raw JSON, `T` is chosen by the reader and decoding errors are reported by `Err`.
+
 ## Inspect and stop
 
 ```go
@@ -98,9 +113,13 @@ err := it.Err()     // sticky error, ErrClosed after Close, nil after a clean en
 it.Close()          // finish; second call is a no-op
 ```
 
-Cancelling the `ctx` passed to element `Next` stops a restock attempt without a sticky iterator error; buffered elements can still be returned. Update methods do not receive the context and cannot be forcibly interrupted.
+Cancelling the `ctx` passed to element `Next` stops that caller's wait without a
+sticky iterator error; buffered elements can still be returned. Prefetch
+continues until completion or `Close`. Closing wakes waiters and waits for an
+active fetch to clean up. Update methods do not receive the context and cannot
+be forcibly interrupted.
 
 ## Limitations
 
 - Descending order is not supported.
-- The stored document is loaded fresh from the database into a new value of the registered type; the cache only supplies the type and, when restocking, the update method.
+- Typed objects must be bound in this process; raw JSON can be read without a cached object.

@@ -64,7 +64,7 @@ The same structs the store persists are available for your own tooling: `MetaDat
 
 ## Type reflection (`pkg/dynReflect`)
 
-`dynReflect` captures the **shape** of a Go type as JSON-serializable `TypeInfo`. The store records it automatically in `MetaData.TypeInfo` at `Register` for the persisted payload (the `data` field, or the whole static object), and a checked `Set` compares the write payload against that snapshot.
+`dynReflect` captures the **shape** of a Go type as JSON-serializable `TypeInfo`. For typed registrations the store records the declared `Get` return type in `MetaData.TypeInfo` and its identity in `TypeID`. Typed writes are checked independently of `Check`.
 
 ```go
 import "github.com/cfjello/go-store/pkg/dynReflect"

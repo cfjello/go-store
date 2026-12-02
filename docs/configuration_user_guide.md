@@ -52,14 +52,14 @@ cfg.DefaultEnv     // map[string]string applied by util.SetEnv
 
 ### Names that change behavior
 
-`NamesConfig` defines two names the store depends on:
+`NamesConfig` includes:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `Names.DataName` | `data` | Name of the field that holds the persisted payload (`Data`, `data`, or `json:"data"`). Required on objects that implement the update method. When the field is missing and the object has no update method, the whole object is stored as static data. |
-| `Names.UpdMethod` | `SetData` | **The no-argument method called on cached objects during job runs and iterator restock.** Objects without this method are registered as `Fixed` static data. Objects with this method must also have the data field. If your domain uses another name (say `Refresh`), change it before creating the store and implement that method on your objects. |
+| `Names.DataName` | `data` | Legacy configuration field; payloads are now selected by `Get() T`, not by field name. |
+| `Names.UpdMethod` | `Upd` | The no-argument method called on cached objects during jobs and restock. It must return `error`. Objects without it are fixed. |
 
-The store reads these at construction; build your own `Config`-backed setup before `store.New` if you need different names.
+The store currently uses the compiled-in default at construction.
 
 ## Recommended setup order
 

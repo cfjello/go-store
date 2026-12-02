@@ -115,11 +115,11 @@ func TestRegisterNotifyToParentMerge(t *testing.T) {
 	inst := keyOf(t) + "_inst"
 	register(t, monitor, &struct{}{}, false)
 	register(t, extra, &struct{}{}, false)
-	if _, err := testStore.Register(types.RegisterArgs{Key: schema, Object: &struct{}{}, NotifyTo: types.NotifyList{monitor}}); err != nil {
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{Key: schema, Object: &struct{}{}, NotifyTo: types.NotifyList{monitor}}); err != nil {
 		t.Fatalf("register schema: %v", err)
 	}
 	// The instance inherits the parent's notify list merged with its own.
-	if _, err := testStore.Register(types.RegisterArgs{Key: inst, ParentKey: schema, Object: &struct{}{}, NotifyTo: types.NotifyList{extra}}); err != nil {
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{Key: inst, ParentKey: schema, Object: &struct{}{}, NotifyTo: types.NotifyList{extra}}); err != nil {
 		t.Fatalf("register instance: %v", err)
 	}
 	got, err := testStore.GetNotify(inst)

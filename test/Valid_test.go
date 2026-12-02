@@ -29,7 +29,7 @@ func newValidTestStore(t *testing.T) *store.Store {
 // registerObject registers obj under key.
 func registerObject(t *testing.T, s *store.Store, key string, obj any) {
 	t.Helper()
-	if _, err := s.Register(types.RegisterArgs{Key: key, Object: obj}); err != nil {
+	if _, err := s.RegisterRaw(types.RegisterArgs{Key: key, Object: obj}); err != nil {
 		t.Fatalf("failed to register key %q: %v", key, err)
 	}
 }

@@ -270,7 +270,7 @@ func NewStoredCoffeeMaker(dataStore *store.Store, id, brand, model string) (*Sto
 			Check:     true,
 			ParentKey: "CoffeeMaker",
 		}
-		if _, err := dataStore.Register(regArgs); err != nil {
+		if _, err := dataStore.RegisterRaw(regArgs); err != nil {
 			return nil, fmt.Errorf("failed to store coffee maker: %w", err)
 		}
 	} else {
@@ -328,7 +328,7 @@ func registerCoffeeMakerSchema(dataStore *store.Store) error {
 		ParentKey: "CoffeeMaker",
 	}
 
-	_, err := dataStore.Register(regArgs)
+	_, err := dataStore.RegisterRaw(regArgs)
 	return err
 }
 

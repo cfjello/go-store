@@ -4,10 +4,10 @@ The `job` package turns dependency metadata into executable update flows. When a
 
 ## The update method contract
 
-Every object that participates in a job flow must implement the **no-argument update method** named by the store's `UpdMethod()` — `SetData` by default (configurable via `NamesConfig.UpdMethod`) — **and** expose a `data` field (`NamesConfig.DataName`) that holds the persisted payload. `Register` rejects an updatable object that has the method but no data field:
+Every registered Go object implements `Get() T` and `Set(T) error`. A runnable object additionally implements the no-argument update method `Upd() error`:
 
 ```go
-func (e *Espresso) SetData() error {
+func (e *Espresso) Upd() error {
 	// Re-read inputs, recompute, and store a new version of e.
 	water := e.loadWater() // e.g. s.Get("", "water-1", &water)
 	...
@@ -16,9 +16,147 @@ func (e *Espresso) SetData() error {
 }
 ```
 
-A missing method, a method that takes arguments, a panic, or a non-nil `error` result fails the run. Objects registered without this method are treated as standalone static data and marked `Fixed`, so job execution never tries to call it. Calls are serialized per object key, so concurrent flows never enter the same object's update method twice at once.
+A missing method, a method that takes arguments, a panic, or a non-nil `error` result fails the run. Objects registered without this method are treated as standalone static data and marked `Fixed`, so job execution never tries to call it. Job runs are serialized per object key; a swarm intentionally runs distinct instances concurrently within one such run.
 
-When `Set`/`Publish` persist an updatable object, only the field named by `NamesConfig.DataName` (`data` by default) is written to `data_json`. Static objects without that field are stored whole.
+`Upd` must explicitly write a new version using the store when it produces one. The object's `Set(T)` only updates its in-memory payload; it must not publish. Raw registrations are fixed.
+
+## Swarms: process a shared iterator in a job
+
+A runnable typed object may also implement `job.SwarmObject`. When that node is
+dirty, the job creates a shared iterator and independent instances of the
+registered consumer's concrete pointer type. Each instance runs its normal
+`Upd`; the job waits for them and calls `SwarmFinished` on the registered
+object. The registered object's own `Upd` is not called for that run.
+The object remains one registered key; instances are not registered.
+Existing objects that do not implement `SwarmObject` work as before.
+
+```go
+type SwarmObject interface {
+	SwarmConfig() job.SwarmConfig
+	NewSwarmInstance(index int, input job.SwarmIterator, report job.SwarmFailureReporter) (job.SwarmInstance, error)
+	RecordSwarmFailure(context.Context, job.Element, error) error
+	SwarmFinished(job.SwarmSummary) error
+}
+
+type SwarmInstance interface { Upd() error }
+```
+
+For example, a consumer can use the same `Upd` with an ordinary iterator or
+with the iterator supplied to its swarm instances:
+
+```go
+type result struct { Sum int; Failed int64 }
+type sumState struct { mu sync.Mutex; sum int }
+
+type consumer struct {
+	store  *store.Store
+	key    string
+	config job.SwarmConfig
+	data   result
+	state  *sumState
+	input  job.SwarmIterator
+	report job.SwarmFailureReporter
+	record func(context.Context, job.Element, error) error
+}
+
+func (c *consumer) Get() result { return c.data }
+func (c *consumer) Set(v result) error { c.data = v; return nil }
+func (c *consumer) Upd() error {
+	for {
+		el, ok := c.input.Next(context.Background())
+		if !ok {
+			return c.input.Err()
+		}
+		value, ok := el.Value.(int)
+		if !ok {
+			if err := c.report(context.Background(), el, fmt.Errorf("expected int, got %T", el.Value)); err != nil {
+				return err
+			}
+			continue
+		}
+		c.state.mu.Lock()
+		c.state.sum += value
+		c.state.mu.Unlock()
+	}
+}
+func (c *consumer) SwarmConfig() job.SwarmConfig { return c.config }
+func (c *consumer) NewSwarmInstance(i int, input job.SwarmIterator, report job.SwarmFailureReporter) (job.SwarmInstance, error) {
+	if i == 0 {
+		c.state.mu.Lock()
+		c.state.sum = 0
+		c.state.mu.Unlock()
+	}
+	return &consumer{input: input, report: report, state: c.state}, nil
+}
+func (c *consumer) RecordSwarmFailure(ctx context.Context, el job.Element, err error) error {
+	return c.record(ctx, el, err) // supply a durable recorder if retry is required
+}
+func (c *consumer) SwarmFinished(summary job.SwarmSummary) error {
+	c.state.mu.Lock()
+	c.data = result{Sum: c.state.sum, Failed: summary.Failed}
+	c.state.mu.Unlock()
+	_, err := c.store.Set(types.SetArgs{Key: c.key, Object: c.data})
+	return err
+}
+```
+
+Register the consumer normally with `Init: true`, initialized state, store,
+key, source configuration, and a configured recorder;
+use `AlwaysRun: true` if every job execution should process it. Register and
+initialize the source separately. The example uses `context`, `fmt`, `sync`,
+and the `job`, `store`, and `types` packages. The top-level `gostore` package
+also exports `SwarmConfig`, `SwarmObject`, `SwarmInstance`,
+`SwarmFailureReporter`, `SwarmSummary`, and `SwarmElement` aliases.
+
+For a single direct call, assign an `*store.Iter` to `input` and a failure
+reporter to `report`, then call `Upd` and close the iterator yourself. A swarm's
+iterator is coordinator-owned: instances must not close it.
+
+`SourceKey` is required. `StoreID` optionally selects an initial source version;
+otherwise the latest is used. `Workers` is fixed for the run, defaults to one
+when zero, and must not be negative. `PrefetchPercent` is optional and is
+passed to the iterator; it requires `Restock`. `Restock` follows continuation versions
+and runs the source job when necessary. The source's `Upd` can fetch and
+publish the next database page; creating no version ends iteration. Use a
+stable external cursor and continuation pages, not full replacement datasets.
+
+Each claim goes to one instance on this in-process iterator. Instances need not
+finish in input order; processing can overlap a fetch for the next page. The
+factory must create distinct, independently usable pointers of exactly the
+registered object's type. Synchronize any application state shared between
+instances.
+`SwarmFinished` receives claimed, successful, and recorded-failure counts
+after all instances finish. Application code owns aggregation and publication.
+`Succeeded` assumes each instance reports all of its item failures. As with a
+direct `Upd`, an instance that returns early has not necessarily exhausted the
+iterator; claims alone are not acknowledgements.
+
+An instance calls the supplied `report` function for an item failure and may
+continue if it returns nil. The function invokes the required failure recorder.
+The job can
+therefore finish successfully with `summary.Failed > 0`; persist or report
+the summary in `SwarmFinished` if it must remain visible. Recorder errors,
+instance update errors or panics, factory errors, iterator/restock errors, and
+completion errors fail the job. A job failure cancels other instances'
+iterator waits and joins them; a running `Upd` that does not return cannot be
+forcibly stopped. Notification-run errors follow the usual `OnError` handling.
+
+The recorder may run concurrently and must be safe for that. For eventual
+retry, durably record the item or a recoverable source identifier and its error:
+logging alone is not a retry queue. `StoreID` and `Local` identify a claimed
+item, but the iterator may release its old version pin while that item is still
+being processed, so the version can be pruned. Claims and checkpoints are not
+durable; a failed job or crash can leave claimed work unfinished, and reruns
+may repeat side effects. Make processing idempotent where necessary.
+
+For restocking initiated by a swarm, the job service tracks its in-process job
+waits and reports detected wait cycles. Already stored continuations can be
+consumed without rejecting a dependency merely because it exists. Tracking
+does not cover arbitrary application mutexes, direct iterator calls outside a
+swarm context, or other processes. In particular, a source update must not
+wait for a consumer that is waiting for that update. Direct `Upd` calls outside
+the job service do not start a swarm. Worker counts are configured by the
+application; `pkg/perf` does not resize them.
 
 ## Create the service
 

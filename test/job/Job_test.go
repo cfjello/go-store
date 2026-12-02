@@ -37,7 +37,7 @@ func TestOrderedWriteProcessHelper(t *testing.T) {
 func TestOrderedWritesAcrossProcesses(t *testing.T) {
 	s := store.New(nil, false)
 	key := "ordered-process-writes"
-	if _, err := s.Register(types.RegisterArgs{Key: key, Object: []string{"initial"}, Init: true}); err != nil {
+	if _, err := s.RegisterRaw(types.RegisterArgs{Key: key, Object: []string{"initial"}, Init: true}); err != nil {
 		t.Fatal(err)
 	}
 	it, err := s.OpenVersionIter(key)
@@ -155,7 +155,7 @@ func TestRetentionAcrossProcessesAndCrashRecovery(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s := store.New(nil, false)
 			key := "retention-process-" + mode
-			if _, err := s.Register(types.RegisterArgs{
+			if _, err := s.RegisterRaw(types.RegisterArgs{
 				Key: key, Object: "old", Init: true, Retention: &types.RetentionConfig{MaxVersions: 1},
 			}); err != nil {
 				t.Fatal(err)
@@ -270,14 +270,16 @@ type retentionJobObject struct {
 	run  func() error
 }
 
-func (o *retentionJobObject) SetData() error { return o.run() }
+func (o *retentionJobObject) Get() struct{}        { return o.Data }
+func (o *retentionJobObject) Set(v struct{}) error { o.Data = v; return nil }
+func (o *retentionJobObject) Upd() error           { return o.run() }
 
 func TestRetentionProtectsSelectedJobVersions(t *testing.T) {
 	s := store.New(nil, false)
 	js := &job.JobService{Store: s}
 	fixedKey, childKey, cleanKey, rootKey := "retention-fixed", "retention-child", "retention-clean", "retention-root"
 	retention := &types.RetentionConfig{MaxVersions: 1}
-	if _, err := s.Register(types.RegisterArgs{
+	if _, err := s.RegisterRaw(types.RegisterArgs{
 		Key: fixedKey, Object: "old", Init: true, Retention: retention,
 	}); err != nil {
 		t.Fatal(err)
@@ -388,7 +390,9 @@ type setDataObj struct {
 	err   error
 }
 
-func (o *setDataObj) SetData() error {
+func (o *setDataObj) Get() struct{}        { return o.Data }
+func (o *setDataObj) Set(v struct{}) error { o.Data = v; return nil }
+func (o *setDataObj) Upd() error {
 	o.calls++
 	return o.err
 }
@@ -396,8 +400,8 @@ func (o *setDataObj) SetData() error {
 func TestExecRunGraphCallsUpdMethodAndStopsOnError(t *testing.T) {
 	s := store.New(nil, true)
 	js := &job.JobService{Store: s}
-	if js.Store.UpdMethod() != "SetData" {
-		t.Fatalf("updMethod = %q, want SetData", js.Store.UpdMethod())
+	if js.Store.UpdMethod() != "Upd" {
+		t.Fatalf("updMethod = %q, want Upd", js.Store.UpdMethod())
 	}
 
 	leaf := &setDataObj{}
@@ -531,7 +535,9 @@ type levelObj struct {
 	err     error
 }
 
-func (o *levelObj) SetData() error {
+func (o *levelObj) Get() struct{}        { return o.Data }
+func (o *levelObj) Set(v struct{}) error { o.Data = v; return nil }
+func (o *levelObj) Upd() error {
 	close(o.started)
 	<-o.release
 	return o.err

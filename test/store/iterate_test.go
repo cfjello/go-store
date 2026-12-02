@@ -61,7 +61,7 @@ func TestAttachedRetentionProcessHelper(t *testing.T) {
 
 func TestRetentionAcrossAttachedProcesses(t *testing.T) {
 	key := keyOf(t)
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key: key, Object: "v", Retention: &types.RetentionConfig{MaxVersions: 1},
 	}); err != nil {
 		t.Fatal(err)
@@ -152,7 +152,7 @@ func keyOf(t *testing.T) string {
 
 func TestRetentionProtectsIteratorAndPrunesPublishedCopies(t *testing.T) {
 	key := keyOf(t)
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key: key, Object: []string{"old"}, Init: true,
 		Retention: &types.RetentionConfig{MaxVersions: 2},
 	}); err != nil {
@@ -202,7 +202,7 @@ func TestRetentionProtectsIteratorAndPrunesPublishedCopies(t *testing.T) {
 
 func TestRetentionDefaultAndOptOut(t *testing.T) {
 	key := keyOf(t)
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key: key, Object: "v", Retention: &types.RetentionConfig{},
 	}); err != nil {
 		t.Fatal(err)
@@ -226,7 +226,7 @@ func TestRetentionDefaultAndOptOut(t *testing.T) {
 	if err != nil || len(ids) != 4 {
 		t.Fatalf("opted-out retention = %d versions, error %v; want 4", len(ids), err)
 	}
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key: key + "-invalid", Object: "v", Retention: &types.RetentionConfig{MaxVersions: -1},
 	}); err == nil {
 		t.Fatal("negative retention must fail")
@@ -235,7 +235,7 @@ func TestRetentionDefaultAndOptOut(t *testing.T) {
 
 func TestRetentionBatchesAndSharedPolicyChanges(t *testing.T) {
 	key := keyOf(t)
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key: key, Object: "v", Retention: &types.RetentionConfig{MaxVersions: 2},
 	}); err != nil {
 		t.Fatal(err)
@@ -278,27 +278,25 @@ func TestRetentionBatchesAndSharedPolicyChanges(t *testing.T) {
 	}
 }
 
-func TestRetentionOnPublishWithoutLocalMetadata(t *testing.T) {
+func TestPublishRequiresRegistration(t *testing.T) {
 	key := keyOf(t)
 	if err := testStore.DB.ConfigureRetention(key, 2); err != nil {
 		t.Fatal(err)
 	}
 	testStore.DB.WaitRetention()
-	for i := 0; i < 4; i++ {
-		if !testStore.Publish(types.SetArgs{Key: key, Object: "v"}) {
-			t.Fatal("publish failed")
-		}
+	if testStore.Publish(types.SetArgs{Key: key, Object: "v"}) {
+		t.Fatal("publish of an unregistered key succeeded")
 	}
 	testStore.DB.WaitRetention()
 	ids, err := testStore.DB.ListVersions(key, 10, "")
-	if err != nil || len(ids) != 2 {
-		t.Fatalf("versions = %v, error %v; want two", ids, err)
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("versions = %v, error %v; want none", ids, err)
 	}
 }
 
 func TestVersionIteratorLiveDetachedAndRetention(t *testing.T) {
 	key := keyOf(t)
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key: key, Object: []string{"a"}, Init: true,
 		Retention: &types.RetentionConfig{MaxVersions: 1},
 	}); err != nil {
@@ -386,7 +384,7 @@ func TestVersionIteratorPreservesExplicitIDInsertionOrder(t *testing.T) {
 
 func TestVersionIteratorsProtectSlowestCursor(t *testing.T) {
 	key := keyOf(t)
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key: key, Object: []string{"a"}, Init: true,
 		Retention: &types.RetentionConfig{MaxVersions: 1},
 	}); err != nil {
@@ -432,7 +430,7 @@ func TestVersionIteratorsProtectSlowestCursor(t *testing.T) {
 
 func TestRetentionPreservesLatestInsertionAndCurrentExplicitID(t *testing.T) {
 	key := keyOf(t)
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key: key, Object: []string{}, Retention: &types.RetentionConfig{MaxVersions: 1},
 	}); err != nil {
 		t.Fatal(err)
@@ -455,7 +453,14 @@ func TestRetentionPreservesLatestInsertionAndCurrentExplicitID(t *testing.T) {
 
 func register(t *testing.T, key string, obj any, init bool) {
 	t.Helper()
-	if _, err := testStore.Register(types.RegisterArgs{Key: key, Object: obj, Init: init}); err != nil {
+	args := types.RegisterArgs{Key: key, Object: obj, Init: init}
+	var err error
+	if _, ok := obj.(interface{ Upd() error }); ok {
+		_, err = testStore.Register(args)
+	} else {
+		_, err = testStore.RegisterRaw(args)
+	}
+	if err != nil {
 		t.Fatalf("register %s: %v", key, err)
 	}
 }
@@ -619,19 +624,21 @@ var (
 	wordSame  bool
 )
 
-func (w *words) SetData() (string, error) {
+func (w *words) Get() []string        { return w.Data }
+func (w *words) Set(v []string) error { w.Data = v; return nil }
+func (w *words) Upd() error {
 	if wordSame {
-		return wordStore.GetCurrStoreID(wordKey)
+		return nil
 	}
 	if wordPage >= len(wordPages) {
-		return "", nil
+		return nil
 	}
-	page := words{Data: wordPages[wordPage]}
+	page := wordPages[wordPage]
 	wordPage++
 	if _, err := wordStore.Set(types.SetArgs{Key: wordKey, Object: page}); err != nil {
-		return "", err
+		return err
 	}
-	return wordStore.GetCurrStoreID(wordKey)
+	return nil
 }
 
 func TestRestockSwitchesObjectAndKeepsCounter(t *testing.T) {
@@ -695,8 +702,8 @@ func TestRestockUsesEveryExistingContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer it.Close()
-	set(t, key, words{Data: []string{"b"}})
-	set(t, key, words{Data: []string{"c"}})
+	set(t, key, []string{"b"})
+	set(t, key, []string{"c"})
 	testStore.DB.WaitRetention()
 	ids, err := testStore.DB.ListVersions(key, 10, "")
 	if err != nil || len(ids) != 3 {
@@ -723,7 +730,9 @@ type restockDependency struct {
 	calls int
 }
 
-func (d *restockDependency) SetData() error {
+func (d *restockDependency) Get() string        { return d.Data }
+func (d *restockDependency) Set(v string) error { d.Data = v; return nil }
+func (d *restockDependency) Upd() error {
 	d.calls++
 	d.Data = "updated"
 	return nil
@@ -737,12 +746,14 @@ type restockRoot struct {
 	calls int
 }
 
-func (r *restockRoot) SetData() error {
+func (r *restockRoot) Get() []string        { return r.Data }
+func (r *restockRoot) Set(v []string) error { r.Data = v; return nil }
+func (r *restockRoot) Upd() error {
 	r.calls++
 	if r.dep.Data != "updated" {
 		return errors.New("dependency was not updated before the root")
 	}
-	_, err := r.s.Set(types.SetArgs{Key: r.key, Object: &restockRoot{Data: []string{r.dep.Data}}})
+	_, err := r.s.Set(types.SetArgs{Key: r.key, Object: []string{r.dep.Data}})
 	return err
 }
 
@@ -799,12 +810,14 @@ type concurrentRestock struct {
 	calls   atomic.Int32
 }
 
-func (r *concurrentRestock) SetData() error {
+func (r *concurrentRestock) Get() []string        { return r.Data }
+func (r *concurrentRestock) Set(v []string) error { r.Data = v; return nil }
+func (r *concurrentRestock) Upd() error {
 	if r.calls.Add(1) == 1 {
 		close(r.started)
 	}
 	<-r.release
-	_, err := r.s.Set(types.SetArgs{Key: r.key, Object: &concurrentRestock{Data: []string{"next"}}})
+	_, err := r.s.Set(types.SetArgs{Key: r.key, Object: []string{"next"}})
 	return err
 }
 
@@ -904,7 +917,7 @@ func TestRestockWaitsForClaimAndUsesExternalVersion(t *testing.T) {
 		t.Fatalf("restock completed while claim held: %+v", got)
 	case <-time.After(150 * time.Millisecond):
 	}
-	set(t, key, words{Data: []string{"external"}})
+	set(t, key, []string{"external"})
 	select {
 	case got := <-results:
 		if !got.ok || got.element.Value != "external" {
@@ -943,7 +956,7 @@ func TestRestockFalseStopsAtCollectionEnd(t *testing.T) {
 	}
 }
 
-func TestRestockSameStoreIDStops(t *testing.T) {
+func TestRestockWithoutNewVersionStops(t *testing.T) {
 	key := keyOf(t)
 	wordStore = testStore
 	wordKey = key
@@ -963,7 +976,7 @@ func TestRestockSameStoreIDStops(t *testing.T) {
 	if _, ok := it.Next(context.Background()); ok {
 		t.Fatal("expected restock to stop")
 	}
-	if !errors.Is(it.Err(), store.ErrRestock) {
+	if it.Err() != nil {
 		t.Fatalf("err = %v", it.Err())
 	}
 }

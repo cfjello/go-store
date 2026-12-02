@@ -17,7 +17,7 @@ func TestPerfCountersOnSet(t *testing.T) {
 
 	key := keyOf(t)
 	obj := &staticPlain{N: 1}
-	if _, err := testStore.Register(types.RegisterArgs{Key: key, Object: obj, Init: true}); err != nil {
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{Key: key, Object: obj, Init: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := testStore.Set(types.SetArgs{Key: key, Object: obj}); err != nil {

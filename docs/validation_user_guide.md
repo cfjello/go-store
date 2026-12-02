@@ -1,23 +1,19 @@
 # Validation
 
-When `Check` is on, a `Set` first compares the **persisted payload type** against `MetaData.TypeInfo`, then validates struct tags on the **cached live object** with [`github.com/go-playground/validator/v10`](https://pkg.go.dev/github.com/go-playground/validator/v10).
+Typed registrations enforce the payload type on every `Set` and `Publish`, independently of `Check`. When `Check` is on, `Set` also validates struct tags on the **cached live object** with [`github.com/go-playground/validator/v10`](https://pkg.go.dev/github.com/go-playground/validator/v10).
 
 ## Payload type check
 
-`Register` records `TypeInfo` of:
-
-1. the `data` field (`Data` / `data` / `json:"data"`, see `NamesConfig.DataName`) when that field exists, or
-2. the whole object when it is static — no `data` field and no update method (`SetData` by default).
-
-A later checked `Set` builds `TypeInfo` of `storedPayload(args.Object)` the same way and rejects a mismatch. Passing the wrapper or the payload value both succeed when they share that payload type.
+`Register` records the declared return type `T` of `Get() T`. A typed `Set` or `Publish` accepts either a value assignable to `T` or an object implementing the same `Get`/`Set` contract. `CheckSkip` cannot disable the type check. Raw registrations do not enforce a Go payload type.
 
 ```go
-// Registered as *updatableObj with a dataPayload field named Data.
+// Registered with Get() dataPayload and Set(dataPayload) error.
 s.Set(types.SetArgs{Key: "maker-1", Object: dataPayload{N: 3}, Check: types.CheckOn}) // ok
 s.Set(types.SetArgs{Key: "maker-1", Object: &otherStruct{}, Check: types.CheckOn})     // type mismatch
 ```
 
 Tag validation still runs against the **cached live object** — the pointer you passed to `Register` — not against the JSON being written.
+Private payload fields are not automatically traversed by struct-tag validation. The object's `Set(T) error` is called when loading into that object, not by a store write. Validate a payload explicitly before writing it.
 
 ## Tag your structs
 
@@ -37,7 +33,7 @@ Any tag supported by go-playground/validator works (`required`, `gte`, `lte`, `e
 Validation is controlled per object by the `Check` flag at registration:
 
 ```go
-s.Register(types.RegisterArgs{
+s.Register(types.RegisterArgs{ // maker implements Get and Set
 	Key:    "maker-1",
 	Object: &maker,
 	Check:  true, // validate before every Set

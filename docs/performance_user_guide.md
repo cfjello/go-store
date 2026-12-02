@@ -93,8 +93,8 @@ cost versus execution (including user `updMethod` time).
 ## Instrumenting your own code
 
 ```go
-func (o *MyObject) SetData() error {
-    defer perf.Track("MyObject.SetData")()
+func (o *MyObject) Upd() error {
+    defer perf.Track("MyObject.Upd")()
     // ...
     return nil
 }

@@ -18,7 +18,9 @@ type updatableObj struct {
 	Skip string      `json:"skip"`
 }
 
-func (o *updatableObj) SetData() error { return nil }
+func (o *updatableObj) Get() dataPayload        { return o.Data }
+func (o *updatableObj) Set(v dataPayload) error { o.Data = v; return nil }
+func (o *updatableObj) Upd() error              { return nil }
 
 type staticPlain struct {
 	N int `json:"n"`
@@ -26,7 +28,7 @@ type staticPlain struct {
 
 func TestRegisterWithoutUpdMethodSetsFixed(t *testing.T) {
 	key := keyOf(t)
-	meta, err := testStore.Register(types.RegisterArgs{
+	meta, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key:    key,
 		Object: &staticPlain{N: 1},
 		Fixed:  false,
@@ -48,7 +50,7 @@ func TestRegisterWithoutUpdMethodSetsFixed(t *testing.T) {
 
 type updNoData struct{}
 
-func (o *updNoData) SetData() error { return nil }
+func (o *updNoData) Upd() error { return nil }
 
 func TestRegisterUpdMethodRequiresDataField(t *testing.T) {
 	_, err := testStore.Register(types.RegisterArgs{
@@ -97,8 +99,8 @@ func TestSetStoresDataFieldNotWrapper(t *testing.T) {
 	if wrap.Data.N != 9 {
 		t.Fatalf("wrap.Data.N = %d, want 9", wrap.Data.N)
 	}
-	if p, ok := got.(*dataPayload); !ok || p != &wrap.Data || p.N != 9 {
-		t.Fatalf("Get returned %#v, want pointer to wrap.Data", got)
+	if p, ok := got.(*updatableObj); !ok || p != &wrap || p.Data.N != 9 {
+		t.Fatalf("Get returned %#v, want wrapper", got)
 	}
 	if wrap.Skip != "" {
 		t.Fatalf("wrapper-only field was persisted: %q", wrap.Skip)
@@ -123,7 +125,7 @@ func TestSetStoresDataFieldNotWrapper(t *testing.T) {
 
 func TestStaticObjectRoundTrip(t *testing.T) {
 	key := keyOf(t)
-	if _, err := testStore.Register(types.RegisterArgs{
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{
 		Key:    key,
 		Object: &staticPlain{N: 4},
 		Init:   true,
@@ -157,7 +159,7 @@ func TestRegisterTypeInfoUsesDataField(t *testing.T) {
 func TestRegisterTypeInfoUsesWholeStaticObject(t *testing.T) {
 	key := keyOf(t)
 	obj := &staticPlain{N: 1}
-	meta, err := testStore.Register(types.RegisterArgs{Key: key, Object: obj})
+	meta, err := testStore.RegisterRaw(types.RegisterArgs{Key: key, Object: obj})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +205,7 @@ func TestSetCheckAcceptsMatchingPayloadType(t *testing.T) {
 	}
 }
 
-func TestSetCheckSkipAllowsTypeMismatch(t *testing.T) {
+func TestSetCheckSkipRejectsTypeMismatch(t *testing.T) {
 	key := keyOf(t)
 	obj := &updatableObj{Data: dataPayload{N: 1}}
 	if _, err := testStore.Register(types.RegisterArgs{Key: key, Object: obj, Check: true}); err != nil {
@@ -213,18 +215,15 @@ func TestSetCheckSkipAllowsTypeMismatch(t *testing.T) {
 		Key:    key,
 		Object: &staticPlain{N: 2},
 		Check:  types.CheckSkip,
-	}); err != nil {
-		t.Fatalf("CheckSkip should bypass type check: %v", err)
+	}); err == nil {
+		t.Fatal("CheckSkip must not bypass the payload type check")
 	}
 }
 
 func TestIterWalksDataFieldCollection(t *testing.T) {
 	key := keyOf(t)
-	type listed struct {
-		Data []string `json:"data"`
-	}
-	obj := &listed{Data: []string{"a", "b"}}
-	if _, err := testStore.Register(types.RegisterArgs{Key: key, Object: obj, Init: true}); err != nil {
+	obj := []string{"a", "b"}
+	if _, err := testStore.RegisterRaw(types.RegisterArgs{Key: key, Object: obj, Init: true}); err != nil {
 		t.Fatal(err)
 	}
 	it, err := testStore.OpenIter(store.OpenOpts{Key: key})

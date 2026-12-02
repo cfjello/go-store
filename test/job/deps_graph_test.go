@@ -14,7 +14,9 @@ type graphObj struct {
 	Data struct{} `json:"data"`
 }
 
-func (o *graphObj) SetData() error { return nil }
+func (o *graphObj) Get() struct{}        { return o.Data }
+func (o *graphObj) Set(v struct{}) error { o.Data = v; return nil }
+func (o *graphObj) Upd() error           { return nil }
 
 // newTestJobService creates a JobService backed by a store. A new struct is
 // used instead of NewJobService so tests do not share the process-wide
@@ -131,7 +133,7 @@ func TestDepsGraphCycle(t *testing.T) {
 func TestDepsGraphVertexFixed(t *testing.T) {
 	js := newTestJobService(t)
 
-	if _, err := js.Store.Register(types.RegisterArgs{Key: "F", Object: &struct{}{}, Fixed: true}); err != nil {
+	if _, err := js.Store.Register(types.RegisterArgs{Key: "F", Object: &graphObj{}, Fixed: true}); err != nil {
 		t.Fatalf("failed to register key F: %v", err)
 	}
 	registerKeys(t, js.Store, "G")
@@ -176,7 +178,7 @@ func TestExecutionOrderSkipsFixed(t *testing.T) {
 
 	// A -> B (fixed) -> D, and A -> C -> D.
 	// B and its child D must be skipped; A and C remain.
-	if _, err := js.Store.Register(types.RegisterArgs{Key: "B", Object: &struct{}{}, Fixed: true}); err != nil {
+	if _, err := js.Store.Register(types.RegisterArgs{Key: "B", Object: &graphObj{}, Fixed: true}); err != nil {
 		t.Fatalf("failed to register key B: %v", err)
 	}
 	registerKeys(t, js.Store, "A", "C", "D")
@@ -239,7 +241,7 @@ func TestExecutionOrderLeavesFirstSkipsFixed(t *testing.T) {
 	js := newTestJobService(t)
 
 	// A -> B (fixed) -> D, and A -> C -> D: leaves first still skips B and D.
-	if _, err := js.Store.Register(types.RegisterArgs{Key: "B", Object: &struct{}{}, Fixed: true}); err != nil {
+	if _, err := js.Store.Register(types.RegisterArgs{Key: "B", Object: &graphObj{}, Fixed: true}); err != nil {
 		t.Fatalf("failed to register key B: %v", err)
 	}
 	registerKeys(t, js.Store, "A", "C", "D")

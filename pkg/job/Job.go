@@ -23,6 +23,7 @@ type Store interface {
 	SetNotifier(types.Notifier)
 	IsRegistered(string) bool
 	Register(types.RegisterArgs) (types.MetaData, error)
+	RegisterRaw(types.RegisterArgs) (types.MetaData, error)
 	Set(types.SetArgs) (types.MetaData, error)
 	GetMeta(string, ...string) (types.MetaData, error)
 	GetCurrStoreID(string) (string, error)
@@ -47,6 +48,8 @@ type JobService struct {
 	idle         sync.Cond            // signalled when inFlight reaches 0; L is runsMu
 	objLocks     sync.Map             // node key -> *sync.Mutex serializing updMethod calls
 	restockLocks sync.Map
+	waitMu       sync.Mutex
+	waits        map[string]map[string]int
 }
 
 // NewLocalJobService constructs an unwired service for a store.
@@ -291,7 +294,7 @@ func (js *JobService) RunGraph(rootKey string) (types.RunGraph, error) {
 	// Register the run graph under rootKey+"_job" if not already registered.
 	jKey := jobKey(rootKey)
 	if !js.Store.IsRegistered(jKey) {
-		if _, err := js.Store.Register(types.RegisterArgs{Key: jKey, Object: &runGraph}); err != nil {
+		if _, err := js.Store.RegisterRaw(types.RegisterArgs{Key: jKey, Object: &runGraph}); err != nil {
 			return types.RunGraph{}, fmt.Errorf("failed to register job graph %q: %v", jKey, err)
 		}
 	}
@@ -345,6 +348,20 @@ type restockRequest struct {
 func (js *JobService) Restock(ctx context.Context, key string, after int64) (string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if guards := swarmGuards(ctx); len(guards) != 0 {
+		_, err := js.Store.DBService().NextOrderedVersion(ctx, key, after)
+		if err == nil {
+			return "", false, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", false, err
+		}
+		release, err := js.addJobWait(guards[len(guards)-1], key)
+		if err != nil {
+			return "", false, err
+		}
+		defer release()
 	}
 	value, _ := js.restockLocks.LoadOrStore(key, make(chan struct{}, 1))
 	gate := value.(chan struct{})
@@ -553,12 +570,20 @@ func (js *JobService) execRunGraph(key string, request *restockRequest) (types.R
 		// writer may publish before we can select it. Keep the key protected
 		// for the run so the actual result cannot be pruned.
 		addRelease(releaseHold)
+		var releaseWait func()
+		if request != nil && len(swarmGuards(request.ctx)) != 0 && nodeKey != key {
+			releaseWait, err = js.addJobWait(key, nodeKey)
+			if err != nil {
+				return abort(err)
+			}
+		}
 		batch.wg.Add(1)
-		go func(batch *levelBatch, obj any, nodeKey string) {
+		go func(batch *levelBatch, obj any, nodeKey string, releaseWait func()) {
 			defer batch.wg.Done()
-			// Serialize updMethod calls per object: concurrent runs of
-			// different roots may share this node. One lock is held at a
-			// time and never nested, so this cannot deadlock.
+			if releaseWait != nil {
+				defer releaseWait()
+			}
+			// Serialize updates per object across concurrent runs.
 			mu := js.objLock(nodeKey)
 			mu.Lock()
 			defer mu.Unlock()
@@ -576,7 +601,20 @@ func (js *JobService) execRunGraph(key string, request *restockRequest) (types.R
 					return
 				}
 			}
-			result, hasResult, err := callAndPin(obj, method, nodeKey, js.Store, addPin)
+			ctx := context.Background()
+			if request != nil {
+				ctx = request.ctx
+			}
+			ranSwarm, err := js.runSwarm(ctx, nodeKey, obj)
+			var result string
+			var hasResult bool
+			if err == nil {
+				if ranSwarm {
+					err = pinCurrent(nodeKey, js.Store, addPin)
+				} else {
+					result, hasResult, err = callAndPin(obj, method, nodeKey, js.Store, addPin)
+				}
+			}
 			if request != nil && nodeKey == key {
 				request.returned, request.hasReturn = result, hasResult
 			}
@@ -587,7 +625,7 @@ func (js *JobService) execRunGraph(key string, request *restockRequest) (types.R
 				}
 				batch.mu.Unlock()
 			}
-		}(batch, obj, nodeKey)
+		}(batch, obj, nodeKey, releaseWait)
 	}
 	if err := waitDeeperThan(-1); err != nil {
 		return types.RunGraph{}, err
@@ -600,22 +638,28 @@ func callAndPin(obj any, method, key string, s Store, addPin func(string, string
 	if err != nil {
 		return "", false, fmt.Errorf("call %s: %w", method, err)
 	}
-	id, err := s.GetCurrStoreID(key)
-	if errors.Is(err, sql.ErrNoRows) {
-		return result, hasResult, nil
-	}
-	if err != nil {
-		return "", false, fmt.Errorf("get updated version: %w", err)
-	}
-	if err := addPin(key, id); err != nil {
-		return "", false, fmt.Errorf("protect updated version: %w", err)
+	if err := pinCurrent(key, s, addPin); err != nil {
+		return "", false, err
 	}
 	return result, hasResult, nil
 }
 
+func pinCurrent(key string, s Store, addPin func(string, string) error) error {
+	id, err := s.GetCurrStoreID(key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get updated version: %w", err)
+	}
+	if err := addPin(key, id); err != nil {
+		return fmt.Errorf("protect updated version: %w", err)
+	}
+	return nil
+}
+
 // callNoArgMethod invokes the exported method name on obj with no arguments.
-// A missing method, a method that requires arguments, a panic, or a non-nil
-// error result is a failed call.
+// The method must have signature Upd() error. Panics and non-nil errors fail.
 func callNoArgMethod(obj any, name string) (err error) {
 	_, _, err = callNoArgMethodResult(obj, name)
 	return err
@@ -638,21 +682,14 @@ func callNoArgMethodResult(obj any, name string) (value string, hasValue bool, e
 	if method.Type().NumIn() != 0 {
 		return "", false, fmt.Errorf("method %s on %T requires %d arguments", name, obj, method.Type().NumIn())
 	}
-	for _, result := range method.Call(nil) {
-		if result.Kind() == reflect.Interface && result.IsNil() {
-			continue
-		}
-		if !result.CanInterface() {
-			continue
-		}
-		if callErr, ok := result.Interface().(error); ok && callErr != nil {
-			return "", false, callErr
-		}
-		if str, ok := result.Interface().(string); ok && !hasValue {
-			value, hasValue = str, true
-		}
+	if method.Type().NumOut() != 1 || method.Type().Out(0) != reflect.TypeOf((*error)(nil)).Elem() {
+		return "", false, fmt.Errorf("method %s on %T must return error", name, obj)
 	}
-	return value, hasValue, nil
+	result := method.Call(nil)[0]
+	if !result.IsNil() {
+		return "", false, result.Interface().(error)
+	}
+	return "", false, nil
 }
 
 // isDirty reports whether a node must re-run. A leaf is dirty when it is older

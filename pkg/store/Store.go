@@ -1,6 +1,8 @@
 package store
 
 import (
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -45,7 +47,6 @@ type Store struct {
 
 	objectCache // caches references to existing registered objects, keyed by store key
 
-	dataName  string
 	updMethod string
 
 	// notifier receives change notifications after successful Set/Publish
@@ -72,7 +73,6 @@ func New(dbServ *database.DBService, reset bool) *Store {
 		InitStoreId: "0000",
 		SoftDel:     "0000",
 		DB:          dbServ,
-		dataName:    config.DefaultConfig().Names.DataName,
 		updMethod:   config.DefaultConfig().Names.UpdMethod,
 		objectCache: objectCache{cache: make(map[string]any)},
 		// job:         job.NewJobService(),
@@ -111,14 +111,41 @@ func (s *Store) JobService() *job.JobService {
 
 // Register registers an object in the store
 func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
+	return s.register(args, false)
+}
+
+// RegisterRaw registers a complete JSON-serializable payload without Go methods.
+// Raw objects are fixed and their decoding type is chosen by the reader.
+func (s *Store) RegisterRaw(args types.RegisterArgs) (types.MetaData, error) {
+	return s.register(args, true)
+}
+
+func (s *Store) register(args types.RegisterArgs, raw bool) (types.MetaData, error) {
 	defer perf.Track("store.Register")()
 
 	if args.Key == "" {
 		return types.MetaData{}, errors.New("the key cannot be empty")
 	}
 
-	if args.Object == nil {
+	if args.Object == nil && !raw {
 		return types.MetaData{}, fmt.Errorf("the address of the object is not valid")
+	}
+	payload := args.Object
+	payloadType := reflect.TypeOf(payload)
+	if !raw {
+		var err error
+		payload, payloadType, err = payloadOf(args.Object)
+		if err != nil {
+			return types.MetaData{}, fmt.Errorf("register %q: %w", args.Key, err)
+		}
+	}
+	previous, err := s.GetMeta(args.Key)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return types.MetaData{}, fmt.Errorf("register %q: read existing metadata: %w", args.Key, err)
+	}
+	if err == nil && ((previous.Raw && !raw) ||
+		(previous.TypeID != "" && (raw || previous.TypeID != payloadTypeID(payloadType)))) {
+		return types.MetaData{}, fmt.Errorf("register %q: payload type differs from existing registration", args.Key)
 	}
 	var retention *types.RetentionConfig
 	if args.Retention != nil {
@@ -136,12 +163,14 @@ func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 		return types.MetaData{}, err
 	}
 	defer release()
-	// No update method means a standalone static data object: jobs never
-	// recompute it, so Fixed is forced on regardless of the caller's flag.
-	if !s.hasUpdMethod(args.Object) {
+	if raw {
 		args.Fixed = true
-	} else if !s.hasDataField(args.Object) {
-		return types.MetaData{}, fmt.Errorf("object %q implements %s but has no %q data field", args.Key, s.updMethod, s.dataName)
+	} else if method := reflect.ValueOf(args.Object).MethodByName(s.updMethod); method.IsValid() {
+		if method.Type().NumIn() != 0 || method.Type().NumOut() != 1 || method.Type().Out(0) != errorType {
+			return types.MetaData{}, fmt.Errorf("object %q must implement %s() error", args.Key, s.updMethod)
+		}
+	} else {
+		args.Fixed = true
 	}
 	// Cache a reference to the registered object for later retrieval by key
 	s.SetCache(args.Key, args.Object)
@@ -165,6 +194,7 @@ func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 		SoftDel:   s.SoftDel,
 		AlwaysRun: args.AlwaysRun,
 		Retention: retention,
+		Raw:       raw,
 	}
 
 	// Resolve the dependencies for the metadata: when the parent key equals the
@@ -193,10 +223,11 @@ func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 	meta.DependsOn = dependsOn
 	meta.NotifyTo = notifyTo
 
-	// TypeInfo is the shape of the persisted payload: the dataName field when
-	// present, otherwise the whole object (static data with no data field and
-	// no update method). Checked Set compares the write payload against this.
-	meta.TypeInfo = dynReflect.BuildTypeInfo(reflect.ValueOf(s.storedPayload(args.Object)))
+	// Record the declared payload type, including nil interface and pointer values.
+	meta.TypeInfo = dynReflect.BuildTypeInfoFromType(payloadType)
+	if !raw {
+		meta.TypeID = payloadTypeID(payloadType)
+	}
 	// Register the key in the store
 	if !s.SetMeta(meta.Key, meta) {
 		return types.MetaData{}, fmt.Errorf("failed to register object named: %s", args.Key)
@@ -215,7 +246,7 @@ func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 		}
 		res := s.DB.SetData(args.Key, types.SetArgs{
 			Key:       args.Key,
-			Object:    s.storedPayload(args.Object),
+			Object:    payload,
 			JobId:     "",
 			Check:     checkMode,
 			ParentKey: meta.ParentKey,
@@ -230,6 +261,60 @@ func (s *Store) Register(args types.RegisterArgs) (types.MetaData, error) {
 	return meta, nil
 }
 
+// Bind attaches a typed object without changing the existing policy. It also
+// adds the payload type ID to compatible metadata created by older versions.
+func (s *Store) Bind(key string, obj any) error {
+	meta, err := s.GetMeta(key)
+	if err != nil {
+		return fmt.Errorf("bind %q: %w", key, err)
+	}
+	if meta.Raw {
+		return fmt.Errorf("bind %q: raw payloads do not have a Go object", key)
+	}
+	_, _, t, err := payloadMethods(obj)
+	if err != nil {
+		return fmt.Errorf("bind %q: %w", key, err)
+	}
+	if (meta.TypeID != "" && meta.TypeID != payloadTypeID(t)) || !meta.TypeInfo.Equal(dynReflect.BuildTypeInfoFromType(t)) {
+		return fmt.Errorf("bind %q: payload type %s does not match registered %s", key, t, meta.TypeInfo.Type)
+	}
+	if !meta.Fixed {
+		method := reflect.ValueOf(obj).MethodByName(s.updMethod)
+		if !method.IsValid() || method.Type().NumIn() != 0 || method.Type().NumOut() != 1 || method.Type().Out(0) != errorType {
+			return fmt.Errorf("bind %q: object must implement %s() error", key, s.updMethod)
+		}
+	}
+	if meta.TypeID == "" {
+		meta.TypeID = payloadTypeID(t)
+		if !s.SetMeta(key, meta) {
+			return fmt.Errorf("bind %q: failed to update legacy type metadata", key)
+		}
+	}
+	s.SetCache(key, obj)
+	return nil
+}
+
+// BindRaw migrates legacy raw metadata or supplies an optional local sample
+// for raw iteration. Migration makes the object fixed and preserves versions.
+func (s *Store) BindRaw(key string, sample any) error {
+	meta, err := s.GetMeta(key)
+	if err != nil {
+		return fmt.Errorf("bind raw %q: %w", key, err)
+	}
+	if meta.TypeID != "" {
+		return fmt.Errorf("bind raw %q: object has a typed payload", key)
+	}
+	if !meta.Raw {
+		meta.Raw = true
+		meta.Fixed = true
+		if !s.SetMeta(key, meta) {
+			return fmt.Errorf("bind raw %q: failed to update legacy metadata", key)
+		}
+	}
+	s.SetCache(key, sample)
+	return nil
+}
+
 // IsRegistered checks if a key is registered
 func (s *Store) IsRegistered(key string) bool {
 	_, err := s.GetMeta(key, key)
@@ -240,7 +325,7 @@ func (s *Store) IsRegistered(key string) bool {
 func (s *Store) Set(args types.SetArgs) (types.MetaData, error) {
 	defer perf.Track("store.Set")()
 
-	if args.Object == nil || args.Key == "" {
+	if args.Key == "" {
 		return types.MetaData{}, errors.New("an named object must be passed to the store")
 	}
 	release, err := s.DB.HoldVersions(args.Key)
@@ -260,36 +345,57 @@ func (s *Store) Set(args types.SetArgs) (types.MetaData, error) {
 	if err != nil {
 		return types.MetaData{}, fmt.Errorf("object %s is not registered: %v", args.Key, err)
 	}
+	if meta.Key != args.Key {
+		return types.MetaData{}, fmt.Errorf("object %s is not registered", args.Key)
+	}
 
-	// Allow a Set to flip the Fixed flag on the existing metadata only when
-	// explicitly requested (non-nil), and only before the object has been
-	// initialized (meta.Init=true freezes Fixed).
 	if args.Fixed != nil && *args.Fixed != meta.Fixed {
 		if meta.Init {
 			return types.MetaData{}, fmt.Errorf("cannot change Fixed on initialized object %s", meta.Key)
 		}
-		meta.Fixed = *args.Fixed
-		s.SetMeta(meta.Key, meta)
-	}
-	// Allow a Set to update the AlwaysRun flag only when explicitly requested
-	// (non-nil); an unspecified flag leaves the registered value intact.
-	if args.AlwaysRun != nil && *args.AlwaysRun != meta.AlwaysRun {
-		meta.AlwaysRun = *args.AlwaysRun
-		s.SetMeta(meta.Key, meta)
+		if !*args.Fixed {
+			obj, ok := s.GetCache(meta.Key)
+			if meta.Raw || !ok || obj == nil {
+				return types.MetaData{}, fmt.Errorf("cannot make %q runnable without an update method", meta.Key)
+			}
+			method := reflect.ValueOf(obj).MethodByName(s.updMethod)
+			if !method.IsValid() || method.Type().NumIn() != 0 || method.Type().NumOut() != 1 || method.Type().Out(0) != errorType {
+				return types.MetaData{}, fmt.Errorf("cannot make %q runnable without %s() error", meta.Key, s.updMethod)
+			}
+		}
 	}
 
 	// args.Check left unspecified (CheckNone) defers to the existing metadata's Check flag
 	check := args.Check.Resolve(meta.Check)
-	payload := s.storedPayload(args.Object)
-	if check {
-		if err := s.checkPayloadType(meta.Key, meta.TypeInfo, payload); err != nil {
+	payload := args.Object
+	if !meta.Raw {
+		payloadType, err := s.registeredPayloadType(meta.Key)
+		if err != nil {
 			return types.MetaData{}, err
 		}
+		payload, err = valueForPayload(args.Object, payloadType)
+		if err != nil {
+			return types.MetaData{}, fmt.Errorf("set %q: %w", args.Key, err)
+		}
+	}
+	if check {
 		if err := s.ValidateCached(meta.Key); err != nil {
 			return types.MetaData{}, err
 		}
 	}
-	// store the object data (the data field when present, else the whole object)
+	changed := false
+	if args.Fixed != nil && *args.Fixed != meta.Fixed {
+		meta.Fixed = *args.Fixed
+		changed = true
+	}
+	if args.AlwaysRun != nil && *args.AlwaysRun != meta.AlwaysRun {
+		meta.AlwaysRun = *args.AlwaysRun
+		changed = true
+	}
+	if changed && !s.SetMeta(meta.Key, meta) {
+		return types.MetaData{}, fmt.Errorf("failed to update metadata for %q", meta.Key)
+	}
+	// Store the complete payload exactly once.
 	args.Object = payload
 	if !s.DB.SetData(args.Key, args) {
 		return types.MetaData{}, fmt.Errorf("failed to store data for %s", meta.Key)
@@ -309,16 +415,30 @@ func (s *Store) Publish(args types.SetArgs) bool {
 	}
 	defer release()
 	args.Publish = true
-	args.Object = s.storedPayload(args.Object)
+	meta, err := s.GetMeta(args.Key)
+	if err != nil {
+		log.Printf("failed to publish unregistered key %q: %v", args.Key, err)
+		return false
+	}
+	if !meta.Raw {
+		payloadType, err := s.registeredPayloadType(meta.Key)
+		if err != nil {
+			log.Printf("failed to publish %q: %v", args.Key, err)
+			return false
+		}
+		args.Object, err = valueForPayload(args.Object, payloadType)
+		if err != nil {
+			log.Printf("failed to publish %q: %v", args.Key, err)
+			return false
+		}
+	}
 	if !s.DB.SetData(args.Key, args) {
 		return false
 	}
 	s.scheduleRetention(args.Key)
 	// The write succeeded: notify every object named in the notify list. A
 	// metadata lookup failure only skips the notification, never the publish.
-	if meta, err := s.GetMeta(args.Key); err == nil {
-		s.notifyChange(meta)
-	}
+	s.notifyChange(meta)
 	return true
 }
 
@@ -465,7 +585,13 @@ func (s *Store) Get(storeID string, key string, userObj any) (any, error) {
 	if key == "" && storeID == "" {
 		return *new(any), errors.New("no \"key\" provided for Get()")
 	}
-	release, err := s.DB.ReadGuard(key, storeID)
+	var release func()
+	var err error
+	if storeID != "" {
+		key, release, err = s.DB.PinVersion(key, storeID)
+	} else {
+		release, err = s.DB.ReadGuard(key, "")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to protect version %q: %w", storeID, err)
 	}
@@ -482,12 +608,52 @@ func (s *Store) Get(storeID string, key string, userObj any) (any, error) {
 		return *new(any), errors.New("no \"storeId\" provided for getData()")
 	}
 
-	// The stored JSON is the data field when present; otherwise the whole
-	// object (standalone static data with no updMethod / no data field).
-	dest := s.payloadDest(userObj)
+	meta, err := s.GetMeta(key)
+	if err != nil {
+		return nil, fmt.Errorf("get metadata for %q: %w", key, err)
+	}
+	dest := userObj
+	var setter reflect.Value
+	var expected reflect.Type
+	if !meta.Raw {
+		expected, err = s.registeredPayloadType(key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	directTarget := !meta.Raw && userObj != nil && reflect.TypeOf(userObj) == reflect.PointerTo(expected)
+	if !meta.Raw && !directTarget && userObj != nil && reflect.ValueOf(userObj).MethodByName("Get").IsValid() {
+		_, set, t, err := payloadMethods(userObj)
+		if err != nil {
+			return nil, err
+		}
+		if !meta.Raw {
+			if t != expected {
+				return nil, fmt.Errorf("get %q: payload type %s, want %s", key, t, expected)
+			}
+		}
+		dest = reflect.New(t).Interface()
+		setter = set
+	} else if !meta.Raw {
+		if userObj == nil {
+			dest = reflect.New(expected).Interface()
+		} else if _, rawJSON := userObj.(*json.RawMessage); !rawJSON && reflect.TypeOf(userObj) != reflect.PointerTo(expected) {
+			return nil, fmt.Errorf("get %q: destination has type %T, want *%s", key, userObj, expected)
+		}
+	}
 	objData, err := s.DB.GetData(storeID, dest)
 	if err != nil {
 		return *new(any), fmt.Errorf("failed to fetch data for %s with storeId: %s: %v", key, storeID, err)
+	}
+	if setter.IsValid() {
+		result := setter.Call([]reflect.Value{reflect.ValueOf(dest).Elem()})
+		if !result[0].IsNil() {
+			return nil, fmt.Errorf("set payload for %q: %w", key, result[0].Interface().(error))
+		}
+		return userObj, nil
+	}
+	if !meta.Raw && userObj == nil {
+		return reflect.ValueOf(dest).Elem().Interface(), nil
 	}
 	return objData, nil
 }
@@ -503,42 +669,6 @@ func (s *Store) scheduleRetention(key string) {
 func (s *Store) PinVersion(key, storeID string) (func(), error) {
 	_, release, err := s.DB.PinVersion(key, storeID)
 	return release, err
-}
-
-// hasUpdMethod reports whether obj implements the store's no-argument update method.
-func (s *Store) hasUpdMethod(obj any) bool {
-	if obj == nil || s.updMethod == "" {
-		return false
-	}
-	m := reflect.ValueOf(obj).MethodByName(s.updMethod)
-	return m.IsValid() && m.Type().NumIn() == 0
-}
-
-// storedPayload is the value persisted for obj: the field named dataName when
-// present, otherwise the object itself (standalone static data).
-func (s *Store) storedPayload(obj any) any {
-	if v, ok := dynReflect.DataValue(obj, s.dataName); ok {
-		return v
-	}
-	return obj
-}
-
-func (s *Store) hasDataField(obj any) bool {
-	_, ok := dynReflect.DataValue(obj, s.dataName)
-	return ok
-}
-
-func (s *Store) dataFieldPtr(obj any) (any, bool) {
-	return dynReflect.DataFieldPtr(obj, s.dataName)
-}
-
-// payloadDest is the unmarshal target for stored JSON: a pointer to
-// obj[dataName] when that field exists, otherwise obj itself.
-func (s *Store) payloadDest(obj any) any {
-	if ptr, ok := s.dataFieldPtr(obj); ok {
-		return ptr
-	}
-	return obj
 }
 
 /*

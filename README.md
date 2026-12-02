@@ -10,6 +10,7 @@ A versioned, dependency-aware object store for Go, backed by SQLite. Register an
 - **Dependency graphs** — declare what an object is built from; build the transitive DAG, detect cycles, and get topological execution orders.
 - **Change notifications** — objects notify registered consumers after every successful write; notification runs are coalesced and executed in the background.
 - **Job engine** — rebuilds a root object's run graph, detects dirty nodes by comparing store IDs, and recomputes them leaves-first with level-aware concurrency.
+- **Job swarms** — opt-in worker pools consume a shared, optionally restocking iterator with application-managed item-failure recording.
 - **Iterators** — shared pull-based cursors over a stored collection, with optional restock through the object's update method.
 - **Flexible persistence** — in-memory SQLite for speed, file SQLite with WAL for durability, or in-memory plus an attached file "persist layer" for explicit publish-to-disk.
 - **HTTP server** — REST API over `/store`, `/job`, and `/perf` resources with CORS middleware, request body limits, and graceful shutdown. Read-only by default; set `REST_ENABLE_WRITES=true` to allow mutations.
@@ -59,10 +60,15 @@ import (
 	gostore "github.com/cfjello/go-store"
 )
 
-type Counter struct {
+type CounterData struct {
 	Name  string `json:"name"  validate:"required"`
 	Value int    `json:"value" validate:"gte=0"`
 }
+
+type Counter struct{ data CounterData }
+
+func (c *Counter) Get() CounterData { return c.data }
+func (c *Counter) Set(v CounterData) error { c.data = v; return nil }
 
 func main() {
 	// In-memory database; set SQLITE_DB_URL to a file URL instead for persistence.
@@ -71,17 +77,17 @@ func main() {
 
 	s := gostore.NewStoreService(true)
 
-	counter := &Counter{Name: "clicks", Value: 0}
-	if _, err := s.Register(gostore.RegisterArgs{Key: "counter-1", Object: counter, Init: true, Check: true}); err != nil {
+	counter := &Counter{data: CounterData{Name: "clicks", Value: 0}}
+	if _, err := s.Register(gostore.RegisterArgs{Key: "counter-1", Object: counter, Init: true}); err != nil {
 		panic(err)
 	}
 
-	counter.Value = 42 // every Set stores a new immutable version
+	counter.data.Value = 42 // every store Set creates a new immutable version
 	if _, err := s.Set(gostore.SetArgs{Key: "counter-1", Object: counter}); err != nil {
 		panic(err)
 	}
 
-	var loaded Counter
+	var loaded CounterData
 	if _, err := s.Get("", "counter-1", &loaded); err != nil { // "" = latest version
 		panic(err)
 	}

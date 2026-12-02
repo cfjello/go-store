@@ -53,10 +53,15 @@ import (
 	gostore "github.com/cfjello/go-store"
 )
 
-type Counter struct {
+type CounterData struct {
 	Name  string `json:"name"  validate:"required"`
 	Value int    `json:"value" validate:"gte=0"`
 }
+
+type Counter struct{ data CounterData }
+
+func (c *Counter) Get() CounterData { return c.data }
+func (c *Counter) Set(v CounterData) error { c.data = v; return nil }
 
 func main() {
 	// In-memory database. Must be set before the store singleton is created.
@@ -66,12 +71,11 @@ func main() {
 	s := gostore.NewStoreService(true) // reset=true drops and recreates the schema
 
 	// 1. Register the object under a key. Init=true also stores the first version.
-	counter := &Counter{Name: "clicks", Value: 0}
+	counter := &Counter{data: CounterData{Name: "clicks", Value: 0}}
 	meta, err := s.Register(gostore.RegisterArgs{
 		Key:    "counter-1",
 		Object: counter,
 		Init:   true, // store the initial value immediately
-		Check:  true, // validate on every Set
 	})
 	if err != nil {
 		panic(err)
@@ -79,13 +83,13 @@ func main() {
 	fmt.Println("registered:", meta.Key)
 
 	// 2. Store a new version. Every Set creates a new ULID-addressed row.
-	counter.Value = 42
+	counter.data.Value = 42
 	if _, err := s.Set(gostore.SetArgs{Key: "counter-1", Object: counter}); err != nil {
 		panic(err)
 	}
 
 	// 3. Read the latest version back into a typed value.
-	var loaded Counter
+	var loaded CounterData
 	if _, err := s.Get("", "counter-1", &loaded); err != nil {
 		panic(err)
 	}

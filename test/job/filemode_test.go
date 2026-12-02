@@ -29,7 +29,7 @@ func TestFileMainWALAndPersistence(t *testing.T) {
 	}
 
 	obj := &struct{}{}
-	if _, err := s.Register(types.RegisterArgs{Key: "fm-persist", Object: obj}); err != nil {
+	if _, err := s.RegisterRaw(types.RegisterArgs{Key: "fm-persist", Object: obj}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	if _, err := s.Set(types.SetArgs{Key: "fm-persist", Object: obj}); err != nil {

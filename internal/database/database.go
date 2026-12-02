@@ -13,8 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cfjello/go-store/pkg/config"
-	"github.com/cfjello/go-store/pkg/dynReflect"
 	"github.com/cfjello/go-store/pkg/perf"
 	"github.com/cfjello/go-store/pkg/types"
 	"github.com/cfjello/go-store/pkg/util"
@@ -167,15 +165,9 @@ func (s *DBService) SetData(key string, args types.SetArgs) bool {
 	return true
 }
 
-// marshalStoredObject encodes the value that belongs in data_json. When obj has
-// an exported field matching Names.DataName (default "data"), that field is the
-// payload. Otherwise the whole object is stored — the standalone static case.
+// marshalStoredObject encodes the complete payload supplied by the store.
 func marshalStoredObject(obj any) ([]byte, error) {
-	payload := obj
-	if v, ok := dynReflect.DataValue(obj, config.DefaultConfig().Names.DataName); ok {
-		payload = v
-	}
-	return json.Marshal(payload)
+	return json.Marshal(obj)
 }
 
 // UpsertData performs an INSERT or UPDATE operation (UPSERT)

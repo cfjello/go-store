@@ -85,7 +85,7 @@ func main() {
 			Init:   true,
 			Check:  false,
 		}
-		_, err := DataStore.Register(regArgs)
+		_, err := DataStore.RegisterRaw(regArgs)
 		if err != nil {
 			log.Printf("Error registering schema entry %s: %v", id, err)
 			break

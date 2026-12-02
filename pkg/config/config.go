@@ -82,7 +82,7 @@ func DefaultConfig() Config {
 		},
 		Names: NamesConfig{
 			DataName:  "data",
-			UpdMethod: "SetData",
+			UpdMethod: "Upd",
 		},
 		RestAPI: RestAPI{
 			EnableWrites:   false,

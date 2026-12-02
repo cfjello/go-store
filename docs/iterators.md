@@ -14,6 +14,7 @@ it, err := s.OpenIter(store.OpenOpts{
     StoreID: "",          // empty: latest row for Key
     JobID:   "job-1",     // recorded only; not used to select rows
     Restock: true,
+    PrefetchPercent: 20,  // optional: fetch when at most 20% remains
 })
 if err != nil {
     return err
@@ -27,6 +28,7 @@ defer it.Close()
 | `StoreID` | One stored row, a ULID from `util.Ulid`. Required when `Key` is empty. `0000` is treated as empty. |
 | `JobID` | Stored on the iterator and returned by `JobID`. It does not filter rows. |
 | `Restock` | Follow existing continuations, then run a dependency-aware job when needed. |
+| `PrefetchPercent` | `0` disables prefetch; `1`–`100` starts one next-batch fetch when that percentage or less remains. Requires `Restock`. |
 
 Provide at least one of `Key` and `StoreID`.
 
@@ -56,7 +58,11 @@ for {
 
 `Next` returns one `Element`. `Value` is the element by value. The caller casts it. `Local` is the index inside the collection of that store id, and goes back to 0 when restock binds a new row. `Overall` starts at 0 and counts every element this iterator has yielded. `StoreID` stays with the element, so another caller can restock without changing an element you already took.
 
-`ctx` may be nil. `Next` then uses `context.Background()`. Buffered elements are returned even if the context is cancelled; cancellation stops a restock attempt without making the iterator fail. A running update method does not receive the context and cannot be forcibly interrupted.
+`store.Element` is an alias of `job.Element` so the same consumer can accept
+an ordinary iterator or a swarm iterator. Its reflected package/type identity
+is therefore `job.Element`.
+
+`ctx` may be nil. `Next` then uses `context.Background()`. Buffered elements are returned even if the context is cancelled. Cancellation stops that caller's wait without making the iterator fail. A fetch started on demand uses the initiating caller's context; other waiters can retry if it is cancelled. An optional prefetch continues independently of that caller until `Close` or completion. A running update method does not receive the context and cannot be forcibly interrupted.
 
 A clean end returns `false` and leaves `Err` nil. Check `Err` after `Next` returns false.
 
@@ -68,13 +74,24 @@ A clean end returns `false` and leaves `Err` nil. Check `Err` after `Next` retur
 | `StoreID()` | Store id currently bound. After restock this is the new id. |
 | `JobID()` | Job id from open. |
 | `Err()` | Sticky restock or load error, or `ErrClosed`. Nil after a clean end. |
-| `Close()` | Mark the iterator finished. A second call is a no-op. |
+| `Close()` | Mark the iterator finished, wake waiters, and wait for any active fetch to release its resources. |
 
 `StoreID()` is the object the iterator is bound to now. Under concurrent `Next` it can move ahead of an element another caller already took. Use `Element.StoreID` for the row an element came from.
 
 ## One object, one collection
 
-The stored document is loaded with `Get` into a new value of the registered type, not from the live cache. The cache is only used to know that type and, when restocking, to call the update method.
+The stored payload is decoded into a new value, not taken from the live cache. For typed keys the cache supplies the payload type and, when restocking, the update method. Raw keys can be read without a cached object.
+
+Iterator payloads must be ordinary JSON data. Their serialized fields may use
+ordinary pointers, slices, arrays, maps, structs, and scalar values, but not
+custom JSON or text marshal/unmarshal methods, non-empty interfaces, functions,
+channels, or other unsupported types. For example, `time.Time` and
+`json.RawMessage` have custom codecs and are rejected as typed iterator
+payloads. Represent such values as ordinary JSON data instead. This restriction
+applies to element and version iterators, including caller-selected raw decode
+types; normal store `Get` and `Set` are unchanged. Types are checked before
+decoding. JSON decoding reconstructs nested data independently; there is no
+additional per-element deep-copy operation.
 
 A slice, array, or map is a collection. Everything else is a collection of one. A struct is one element, not one element per field. A stored graph is one element unless you stored it as a slice or a map.
 
@@ -96,10 +113,10 @@ The current collection is the window. There is no separate limit field. `Next` r
 
 Set `Restock: true` only when each newer version is a **continuation** of the previous version, not a complete replacement dataset. This is an iterator option, not a registration property.
 
-After exhausting a collection, the iterator first consumes existing newer versions in insertion order. If none exists, it uses the store's automatically created job service to rebuild the dependency graph, update dirty dependencies, and run the root's no-argument update method (`SetData` by default). The graph is rebuilt for each restock, so dependency changes are observed. Competing restock jobs coordinate through SQLite and recheck for an already-created continuation.
+After exhausting a collection, the iterator first consumes existing newer versions in insertion order. If none exists, it uses the store's automatically created job service to rebuild the dependency graph, update dirty dependencies, and run the root's `Upd() error` method. The graph is rebuilt for each restock, so dependency changes are observed. Competing restock jobs coordinate through SQLite and recheck for an already-created continuation.
 
 ```go
-func (w *words) SetData() error {
+func (w *words) Upd() error {
     if done {
         return nil
     }
@@ -108,13 +125,31 @@ func (w *words) SetData() error {
 }
 ```
 
-The job need not return an ID: the iterator finds the next stored version. A job that creates no version ends iteration cleanly, unless it returns the current ID (`ErrRestock`) or another nonempty ID without creating a newer version (an error). A non-nil update error is sticky. `Local` resets on each switch; `Overall` continues.
+The job does not return an ID: the iterator finds the next stored version. A job that creates no version ends iteration cleanly. A non-nil update error is sticky. `Local` resets on each switch; `Overall` continues.
 
 An empty continuation is a clean end if no later version is already available.
 
 `Restock: false` never calls the method. The iterator ends when the opened collection ends.
 
-The method runs while `Next` holds the iterator lock. It must not call methods on the same iterator. `Set` and `Get` on the store are fine. A missing method, a method that requires arguments, or a panic fails the restock.
+The source job runs outside the iterator mutex. Waiters remain attached to the
+same iterator and resume when it switches to the next batch; the switch happens
+only after the current batch has been handed out. Workers can still be
+processing elements from the previous batch. Source updates must not wait on
+the same iterator or on application mutexes held by callers waiting for that
+update: Go cannot resolve such a circular wait. A missing method, a method
+that requires arguments, or a panic fails the restock.
+
+### Optional prefetch
+
+Set `PrefetchPercent` to a value from `1` to `100` to start fetching when the
+remaining count is at most that percentage of the current batch, rounded up.
+Only one next batch is fetched at a time; it remains separate until the
+current batch is exhausted. Already buffered elements stay available during
+the fetch. A prefetch failure is reported when the next batch is needed,
+after buffered elements are delivered. A prefetch may publish a continuation
+and trigger notifications earlier than an on-demand restock. Closing wakes
+waiting callers, cancels the fetch, and waits for cleanup; an update method
+already running cannot be forcibly interrupted, so `Close` can wait for it.
 
 `JobID` is not passed to the method; the iterator only records the value from open.
 
@@ -139,6 +174,9 @@ for {
 ```
 
 `Next` returns retained versions in insertion order. Values are freshly decoded, detached copies: Go does not provide read-only references. Concurrent calls share the cursor. A clean `false` is temporary: call `Next` again after a later write. Cancellation is not sticky. Other errors are sticky; `Close` releases protection and returns any release error.
+
+Use `store.OpenTypedVersionIter[T](s, key)` to get `TypedVersion[T]` values instead of `any`. For a typed key, `T` must match its registered payload type. For raw data, `T` is the reader's chosen JSON decoding type.
+The untyped iterator decodes raw values using the locally registered sample's type, or ordinary JSON types if no sample is bound. Use `OpenTypedVersionIter[any]` for heterogeneous raw versions.
 
 The iterator protects its current and unread versions until it advances or closes. Versions already pruned before opening cannot be recovered. Pre-existing rows are backfilled in ID order because their original insertion order is unknown. Use distinct store IDs for distinct versions. Raw SQL writes bypass the ordering ledger and retention coordination.
 
@@ -180,13 +218,12 @@ A sticky restock error makes every `Next` return false, so the workers exit and 
 | Error | When |
 |---|---|
 | `ErrClosed` | `Err` after `Close`. |
-| `ErrRestock` | The update method returned the store id already bound. Wrapped with the key. Use `errors.Is`. |
 | `store: iterator requires a key or a store id` | Both were empty. |
 | `store: key "k" is not registered` | Open on an unknown key. |
 | `store: key "k" is deleted` | Open after `UnRegister`. |
 | `store: store id "..." belongs to "..."` | `StoreID` is a row for a different key. |
 | `store: no current value` | `Key` is registered but has no data row. |
-| `method SetData not found` | `Restock` is set and the cached object has no such method. |
+| `method Upd not found` | `Restock` is set and the cached object has no such method. |
 
 A clean end is not an error.
 
@@ -197,4 +234,4 @@ A clean end is not an error.
 - No descending order and no mode switch. Slices and maps yield elements; other values yield themselves.
 - The window is the current object. There is no numeric page size.
 - The update method is no-argument and must persist its new version.
-- Names and bookmarks are not written to the database. Nothing here survives a restart except the rows `SetData` itself stored.
+- Names and bookmarks are not written to the database. Nothing here survives a restart except the stored rows.

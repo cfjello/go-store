@@ -31,7 +31,9 @@ type MetaData struct {
 	DependsOn Dependencies        `json:"depends,omitempty"`
 	NotifyTo  NotifyList          `json:"notifyTo,omitempty"`
 	TypeInfo  dynReflect.TypeInfo `json:"typeInfo,omitempty"`
+	TypeID    string              `json:"typeId,omitempty"`
 	Retention *RetentionConfig    `json:"retention,omitempty"`
+	Raw       bool                `json:"raw,omitempty"`
 }
 
 // RetentionConfig enables version cleanup for a registered key.

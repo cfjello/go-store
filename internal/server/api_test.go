@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cfjello/go-store/internal/database"
 	"github.com/cfjello/go-store/pkg/config"
@@ -26,6 +27,83 @@ type apiTestEnv struct {
 	readOnly *httptest.Server // EnableWrites: false
 	writable *httptest.Server // EnableWrites: true
 	jobs     *job.JobService
+}
+
+type typedAPIPayload struct {
+	Data string `json:"data"`
+}
+
+type typedAPIObject struct {
+	data typedAPIPayload
+}
+
+type typedAPITime struct{ data time.Time }
+
+func (o *typedAPITime) Get() time.Time        { return o.data }
+func (o *typedAPITime) Set(v time.Time) error { o.data = v; return nil }
+
+func (o *typedAPIObject) Get() typedAPIPayload { return o.data }
+func (o *typedAPIObject) Set(v typedAPIPayload) error {
+	o.data = v
+	return nil
+}
+
+func TestHTTPWritesTypedPayload(t *testing.T) {
+	e := testEnv(t)
+	key := "api-typed-payload"
+	if _, err := e.jobs.Store.Register(types.RegisterArgs{
+		Key: key, Object: &typedAPIObject{data: typedAPIPayload{Data: "old"}}, Init: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := doJSON(t, e.writable, http.MethodPut, "/store/objects/"+key, `{"data":{"data":"new"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = get(t, e.readOnly, "/store/objects/"+key)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"data":"new"}` {
+		t.Fatalf("get = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, e.writable, http.MethodPost, "/store/objects/"+key+"/publish", `{"data":{"data":"published"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("publish = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, e.writable, http.MethodPut, "/store/objects/"+key, `{"data":{"data":42}}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid typed payload = %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, err := e.jobs.Store.Register(types.RegisterArgs{Key: "api-typed-time", Object: &typedAPITime{}, Init: true}); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(t, e.writable, http.MethodPut, "/store/objects/api-typed-time", `{"data":"invalid-date"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid custom decoder payload = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHTTPRawJSONPreservesDataAndNull(t *testing.T) {
+	e := testEnv(t)
+	key := "api-raw-payload"
+	rec := doJSON(t, e.writable, http.MethodPost, "/store/objects", `{"key":"`+key+`","object":{"data":{"data":"value"},"other":"kept"},"init":true}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = get(t, e.readOnly, "/store/objects/"+key)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"data":{"data":"value"},"other":"kept"}` {
+		t.Fatalf("get = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, e.writable, http.MethodPut, "/store/objects/"+key, `{"data":null}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put null = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = get(t, e.readOnly, "/store/objects/"+key)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "null" {
+		t.Fatalf("get null = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, e.writable, http.MethodPut, "/store/objects/"+key, `{}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing data = %d: %s", rec.Code, rec.Body.String())
+	}
 }
 
 var (
@@ -59,7 +137,7 @@ func testEnv(t *testing.T) *apiTestEnv {
 		// Seed objects for the read-only tests, in dependency order.
 		seed := func(key string, deps []string) {
 			t.Helper()
-			if _, err := st.Register(types.RegisterArgs{
+			if _, err := st.RegisterRaw(types.RegisterArgs{
 				Key:       key,
 				Object:    map[string]any{"v": float64(1)},
 				Init:      true,

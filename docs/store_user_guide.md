@@ -21,6 +21,14 @@ s := store.New(db, false)
 `Register` puts a key under store management and caches the live object for later use (validation, iterators, job runs):
 
 ```go
+type CoffeeMaker struct{ data CoffeeMakerModel }
+
+func (c *CoffeeMaker) Get() CoffeeMakerModel { return c.data }
+func (c *CoffeeMaker) Set(v CoffeeMakerModel) error {
+    c.data = v
+    return nil
+}
+
 meta, err := s.Register(types.RegisterArgs{
 	Key:       "maker-1",        // required, unique object key
 	Object:    &CoffeeMaker{},   // required: pointer to the live object
@@ -36,12 +44,18 @@ meta, err := s.Register(types.RegisterArgs{
 
 Rules:
 
-- `Key` and a non-nil `Object` are required.
-- If the object does **not** implement the store's update method (`SetData` by default), it is treated as a standalone static data object and `Fixed` is set to `true` even when the caller passed `false`.
-- If it **does** implement the update method, it must also have a `data` field (`Data`, `data`, or `json:"data"`); otherwise `Register` returns an error.
-- `Init: true` performs registration **and** the first write atomically from the caller's perspective; a failed write returns an error with `meta.Init` flipped back to `false`.
+- `Key` and a non-nil `Object` implementing `Get() T` and `Set(T) error` are required. The field holding `T` can be private and have any name. `Set` changes the object in memory; it must not write or publish a version.
+- The optional `Upd() error` is a separate job update method. Objects without it are marked `Fixed`.
+- Use `RegisterRaw` for complete JSON payloads without Go methods, including plain static data. Raw objects are fixed; the reader chooses the decoding type. HTTP registration uses this path.
+- `Init: true` also writes the first version. A failed initialization returns an error.
 - When `ParentKey` differs from `Key`, the child merges the parent's dependency list and notify list with its own.
-- `Register` records reflection-based type information (`MetaData.TypeInfo`) for the **persisted payload**: the `data` field when present, otherwise the whole object (static data with no `data` field and no update method).
+- `Register` records the declared payload type in `MetaData.TypeInfo` and `TypeID`. The store enforces it for typed writes and reads.
+
+After reopening a database, call `s.Bind(key, object)` to attach a correctly typed Go object without overwriting its policy. Raw payloads do not need binding for reads.
+
+### Migration
+
+Back up the database and stop writers before migrating. Replace exported `Data` field discovery with explicit `Get` and `Set` methods, and rename no-argument job `SetData() error` to `Upd() error`. Use `RegisterRaw` for new data without methods. For existing typed metadata without a type ID, `Bind` verifies the recorded payload type and adds the ID while preserving settings. For existing raw data, `BindRaw(key, sample)` marks its metadata as raw and fixed without rewriting versions; use `nil` as the sample to decode iterator values as ordinary JSON. Type changes require an explicit data migration. Previously lost nested payload fields cannot be recovered by this migration.
 
 `IsRegistered(key)` (alias `Has(key)`) reports whether a key is registered. `IsPublished(key)` reports whether it has been initialized with data.
 
@@ -52,7 +66,7 @@ Every `Set` writes a **new version** of the object. Generated [ULID](https://git
 ```go
 meta, err := s.Set(types.SetArgs{
 	Key:       "maker-1",       // must be registered
-	Object:    maker,           // wrapper or payload; the data field is what is stored
+	Object:    maker,           // typed object or a value of its payload type
 	StoreId:   "",              // normally empty; a new ULID is generated per version
 	JobId:     "job-42",        // optional run correlation ID; defaults to the store ID
 	Check:     types.CheckNone, // CheckOn/CheckSkip override the registered Check flag
@@ -63,9 +77,9 @@ meta, err := s.Set(types.SetArgs{
 ```
 
 - `GetCurrStoreID(key)` returns the highest store ID for a key; with custom IDs this can differ from the latest insertion.
-- The persisted JSON is the object's **data payload**: an exported field named `Data` / `data`, or tagged `json:"data"` (see `NamesConfig.DataName`). If that field is absent, the whole object is stored — the standalone static case.
+- Typed objects persist the complete value returned by `Get`; raw objects persist the complete supplied value, including any fields named `data`.
 - `Fixed` may only be flipped via `SetArgs.Fixed` **before** the object is initialized; afterwards it is frozen.
-- `Check: types.CheckOn` type-checks the write payload against `MetaData.TypeInfo` and validates the cached object before writing (see the [Validation guide](validation_user_guide.md)).
+- Payload types are checked for typed keys on every write, even with `CheckSkip`. `Check: types.CheckOn` also validates the cached object (see the [Validation guide](validation_user_guide.md)).
 - A successful `Set` fires change notifications to every object on the key's notify list (see [Notifications](notifications_user_guide.md)).
 
 ## Publishing
@@ -76,7 +90,7 @@ meta, err := s.Set(types.SetArgs{
 ok := s.Publish(types.SetArgs{Key: "maker-1", Object: maker})
 ```
 
-Publish skips registration metadata checks and returns a plain `bool`. It also fires change notifications.
+Publish requires a registered key and enforces typed payloads. It returns a plain `bool` and logs failures. It also fires change notifications.
 
 ## Version retention
 
@@ -119,7 +133,9 @@ pinned, err := s.Get("01J9X7...", "maker-1", &maker) // exact version by store I
 ```
 
 - Pass an empty `storeID` to read the newest version; pass a store ID to pin one.
-- `userObj` must be a non-nil pointer. The stored JSON is unmarshaled into `userObj[dataName]` when that field exists, otherwise into `userObj` itself. The pointer that was filled (the data field or the whole object) is returned.
+- For typed keys, pass a pointer to the payload type, or a matching object whose `Set` method receives the decoded payload. `Set` errors are returned. Alternatively, `store.GetTyped[T](s, storeID, key)` returns `T`.
+- For raw keys, the caller chooses a JSON decoding destination. Go's JSON decoder does not guarantee that the chosen type is semantically correct.
+- When both key and store ID are provided, they must refer to the same object.
 - The special ID `"0000"` is the store's zero value and is rejected.
 
 ## Metadata
@@ -131,7 +147,7 @@ meta, err := s.GetMeta("maker-1") // optional second arg: schema key fallback
 ok := s.SetMeta("maker-1", meta)  // persist a modified record
 ```
 
-Important fields: `Key`, `Init`, `Fixed`, `Check`, `AlwaysRun`, `ParentKey`, `DependsOn`, `NotifyTo`, `SoftDel`, `TypeInfo`. Prefer the dedicated helpers (`SetDeps`, `SetNotify`, …) over editing metadata by hand — they validate their input.
+Important fields: `Key`, `Init`, `Fixed`, `Check`, `AlwaysRun`, `ParentKey`, `DependsOn`, `NotifyTo`, `SoftDel`, `TypeInfo`, `TypeID`, `Raw`. Prefer the dedicated helpers (`SetDeps`, `SetNotify`, …) over editing metadata by hand.
 
 ## Removing objects: soft delete
 
