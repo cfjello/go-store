@@ -147,16 +147,15 @@ func (s *Store) register(args types.RegisterArgs, raw bool) (types.MetaData, err
 		(previous.TypeID != "" && (raw || previous.TypeID != payloadTypeID(payloadType)))) {
 		return types.MetaData{}, fmt.Errorf("register %q: payload type differs from existing registration", args.Key)
 	}
-	var retention *types.RetentionConfig
+	// A nil limit keeps whatever policy the key already has.
+	var maxVersions *int
 	if args.Retention != nil {
 		if args.Retention.MaxVersions < 0 {
 			return types.MetaData{}, errors.New("retention max versions cannot be negative")
 		}
-		max := args.Retention.MaxVersions
-		if max == 0 {
-			max = 100
+		if args.Retention.MaxVersions > 0 {
+			maxVersions = &args.Retention.MaxVersions
 		}
-		retention = &types.RetentionConfig{MaxVersions: max}
 	}
 	release, err := s.DB.HoldVersions(args.Key)
 	if err != nil {
@@ -193,7 +192,6 @@ func (s *Store) register(args types.RegisterArgs, raw bool) (types.MetaData, err
 		Check:     args.Check,
 		SoftDel:   s.SoftDel,
 		AlwaysRun: args.AlwaysRun,
-		Retention: retention,
 		Raw:       raw,
 	}
 
@@ -232,11 +230,8 @@ func (s *Store) register(args types.RegisterArgs, raw bool) (types.MetaData, err
 	if !s.SetMeta(meta.Key, meta) {
 		return types.MetaData{}, fmt.Errorf("failed to register object named: %s", args.Key)
 	}
-	maxVersions := 0
-	if meta.Retention != nil {
-		maxVersions = meta.Retention.MaxVersions
-	}
-	if err := s.DB.ConfigureRetention(meta.Key, maxVersions); err != nil {
+	meta.Retention, err = s.DB.ApplyRetention(meta.Key, maxVersions)
+	if err != nil {
 		return types.MetaData{}, err
 	}
 	if meta.Init {
@@ -259,6 +254,27 @@ func (s *Store) register(args types.RegisterArgs, raw bool) (types.MetaData, err
 		return meta, nil
 	}
 	return meta, nil
+}
+
+// Threshold limits the number of stored versions of a registered key. Older
+// versions are removed in the background once no job, iterator or pin needs
+// them. Zero removes the limit.
+func (s *Store) Threshold(key string, maxVersions int) error {
+	if key == "" {
+		return errors.New("the key cannot be empty")
+	}
+	if maxVersions < 0 {
+		return errors.New("retention max versions cannot be negative")
+	}
+	meta, err := s.GetMeta(key)
+	if err != nil {
+		return fmt.Errorf("object %q is not registered: %w", key, err)
+	}
+	if meta.Key != key {
+		return fmt.Errorf("object %q is not registered", key)
+	}
+	_, err = s.DB.ApplyRetention(key, &maxVersions)
+	return err
 }
 
 // Bind attaches a typed object without changing the existing policy. It also

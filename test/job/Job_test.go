@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -225,31 +226,25 @@ func TestRetentionAcrossProcessesAndCrashRecovery(t *testing.T) {
 				}
 			}
 			s.DB.WaitRetention()
-			ids, err := s.DB.ListVersions(key, 10, "")
-			want := 2
-			if mode == "range" {
-				want = 4
-			}
-			if err != nil || len(ids) != want {
-				t.Fatalf("cross-process pin: versions %v, error %v", ids, err)
-			}
 			if mode != "crash" {
+				ids, err := s.DB.ListVersions(key, 10, "")
+				want := 2
+				if mode == "range" {
+					want = 4
+				}
+				if err != nil || len(ids) != want {
+					t.Fatalf("cross-process pin: versions %v, error %v", ids, err)
+				}
 				wait()
 				if waitErr != nil {
 					t.Fatal(waitErr)
 				}
-			} else {
-				result, err := s.DB.DB.Exec("DELETE FROM main.retention_locks WHERE meta_key = ? AND data_id = ?", key, oldID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if n, _ := result.RowsAffected(); n != 1 {
-					t.Fatalf("stale pin count = %d, want 1", n)
-				}
+			} else if _, err := s.DB.ReapStaleLocks(); err != nil {
+				t.Fatal(err)
 			}
 			deadline := time.Now().Add(8 * time.Second)
 			for {
-				ids, err = s.DB.ListVersions(key, 10, "")
+				ids, err := s.DB.ListVersions(key, 10, "")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -381,6 +376,71 @@ func TestRetentionProtectsSelectedJobVersions(t *testing.T) {
 		if err != nil || len(ids) != 1 {
 			t.Fatalf("versions for %s after job = %v, error %v", key, ids, err)
 		}
+	}
+}
+
+func TestRetentionPrunesVersionsOlderThanRunningInput(t *testing.T) {
+	s := store.New(nil, false)
+	js := &job.JobService{Store: s}
+	key := "retention-watermark"
+	obj := &retentionJobObject{}
+	if _, err := s.Register(types.RegisterArgs{Key: key, Object: obj, AlwaysRun: true}); err != nil {
+		t.Fatal(err)
+	}
+	set := func() string {
+		if _, err := s.Set(types.SetArgs{Key: key, Object: obj}); err != nil {
+			t.Fatal(err)
+		}
+		id, err := s.GetCurrStoreID(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	older, start := set(), set()
+	var during []string
+	obj.run = func() error {
+		if err := s.Threshold(key, 1); err != nil {
+			return err
+		}
+		newer := []string{set(), set()}
+		s.DB.WaitRetention()
+		ids, err := s.DB.ListVersions(key, 10, "")
+		during = ids
+		want := append([]string{start}, newer...)
+		for _, id := range want {
+			if !slices.Contains(ids, id) {
+				return fmt.Errorf("version %s pruned while running: %v", id, ids)
+			}
+		}
+		return err
+	}
+	if _, err := js.RunGraph(key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.ExecRunGraph(key); err != nil {
+		t.Fatal(err)
+	}
+	if len(during) != 3 || slices.Contains(during, older) {
+		t.Fatalf("versions while running = %v, want the starting version and newer only", during)
+	}
+	s.DB.WaitRetention()
+	if ids, err := s.DB.ListVersions(key, 10, ""); err != nil || len(ids) != 1 {
+		t.Fatalf("versions after job = %v, error %v", ids, err)
+	}
+	// The run graph snapshot inherits the root's limit.
+	for i := 0; i < 2; i++ {
+		if _, err := js.RunGraph(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.DB.WaitRetention()
+	if ids, err := s.DB.ListVersions(key+"_job", 10, ""); err != nil || len(ids) != 1 {
+		t.Fatalf("run graph versions = %v, error %v; want 1", ids, err)
+	}
+	var orphans int
+	if err := s.DB.DB.QueryRow("SELECT count(*) FROM version_order o WHERE meta_key = ? AND NOT EXISTS (SELECT 1 FROM data d WHERE d.data_id = o.data_id)", key).Scan(&orphans); err != nil || orphans != 0 {
+		t.Fatalf("orphaned ordering rows = %d, error %v", orphans, err)
 	}
 }
 

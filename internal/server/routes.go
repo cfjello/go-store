@@ -23,6 +23,7 @@ func (s *Server) RegisterRoutes() http.Handler {
 	mux.HandleFunc("GET /store/objects/{key}/versions", s.listVersionsHandler)
 	mux.HandleFunc("GET /store/objects/{key}/meta", s.getMetaHandler)
 	mux.HandleFunc("PATCH /store/objects/{key}/meta", s.patchMetaHandler)
+	mux.HandleFunc("PUT /store/objects/{key}/threshold", s.putThresholdHandler)
 	mux.HandleFunc("GET /store/objects/{key}/deps", s.getDepsHandler)
 	mux.HandleFunc("PUT /store/objects/{key}/deps", s.putDepsHandler)
 	mux.HandleFunc("POST /store/objects/{key}/deps", s.postDepsHandler)

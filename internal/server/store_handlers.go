@@ -46,6 +46,41 @@ type patchMetaRequest struct {
 	AlwaysRun *bool `json:"alwaysRun"`
 }
 
+// thresholdRequest is the PUT /store/objects/{key}/threshold body.
+type thresholdRequest struct {
+	MaxVersions *int `json:"maxVersions"`
+}
+
+// putThresholdHandler serves PUT /store/objects/{key}/threshold.
+func (s *Server) putThresholdHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireWrites(w) {
+		return
+	}
+	key, ok := pathKey(w, r)
+	if !ok {
+		return
+	}
+	var req thresholdRequest
+	if write := s.decodeJSONBody(w, r, &req); write != nil {
+		write()
+		return
+	}
+	if req.MaxVersions == nil || *req.MaxVersions < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "maxVersions must be zero or a positive number")
+		return
+	}
+	if err := s.store.Threshold(key, *req.MaxVersions); err != nil {
+		storeError(w, err)
+		return
+	}
+	meta, err := s.store.GetMeta(key)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, meta)
+}
+
 // keyListRequest is the shared deps/notify mutation body: Keys for
 // set/add/remove, Merge (deps only) to union another object's list.
 type keyListRequest struct {

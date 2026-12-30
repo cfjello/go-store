@@ -315,6 +315,9 @@ func (js *JobService) RunGraph(rootKey string) (types.RunGraph, error) {
 	}); !ok {
 		return types.RunGraph{}, fmt.Errorf("failed to publish job graph %q", jKey)
 	}
+	if err := js.Store.DBService().SetRetentionParent(jKey, rootKey); err != nil {
+		return types.RunGraph{}, err
+	}
 	if err := js.Store.DBService().RefreshRetention(jKey); err != nil {
 		return types.RunGraph{}, err
 	}
@@ -567,9 +570,14 @@ func (js *JobService) execRunGraph(key string, request *restockRequest) (types.R
 			batches[node.Level] = batch
 		}
 		// Update methods do not report the written store ID, and another
-		// writer may publish before we can select it. Keep the key protected
-		// for the run so the actual result cannot be pruned.
-		addRelease(releaseHold)
+		// writer may publish before we can select it. Protect the current and
+		// all newer versions for the run; older ones remain prunable.
+		versions, err := js.openInputRange(nodeKey, currStoreID)
+		releaseHold()
+		if err != nil {
+			return abort(fmt.Errorf("failed to protect input %q: %w", nodeKey, err))
+		}
+		addRelease(func() { _ = versions.Close() }) // Close logs its own failure
 		var releaseWait func()
 		if request != nil && len(swarmGuards(request.ctx)) != 0 && nodeKey != key {
 			releaseWait, err = js.addJobWait(key, nodeKey)
@@ -631,6 +639,21 @@ func (js *JobService) execRunGraph(key string, request *restockRequest) (types.R
 		return types.RunGraph{}, err
 	}
 	return runGraph, nil
+}
+
+// openInputRange protects storeID and every later version of key. An empty
+// storeID protects all versions. The caller must hold the key's versions.
+func (js *JobService) openInputRange(key, storeID string) (*database.VersionRange, error) {
+	db := js.Store.DBService()
+	var after int64
+	if storeID != "" {
+		sequence, err := db.VersionSequence(context.Background(), key, storeID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		after = sequence
+	}
+	return db.OpenVersionRange(key, after)
 }
 
 func callAndPin(obj any, method, key string, s Store, addPin func(string, string) error) (string, bool, error) {

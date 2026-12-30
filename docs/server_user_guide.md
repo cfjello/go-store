@@ -54,6 +54,7 @@ Server is running on port 9090
 | `GET` | `/store/objects/{key}/versions` | List version IDs, newest first. Params: `limit`, `cursor`. |
 | `GET` | `/store/objects/{key}/meta` | Full `MetaData` including `depends`, `notifyTo`, `typeInfo`, and the `deleted` tombstone. |
 | `PATCH` | `/store/objects/{key}/meta` | **Write.** Update `check`, `alwaysRun`, or `fixed` (only while uninitialized; `409 fixed_immutable` afterwards). |
+| `PUT` | `/store/objects/{key}/threshold` | **Write.** Body `{"maxVersions": n}`: set the [version limit](store_user_guide.md#version-retention), `0` removes it. Returns `MetaData`. |
 | `GET` | `/store/objects/{key}/deps` | List dependency keys → `{"keys": [...]}`. |
 | `PUT` / `POST` / `DELETE` | `/store/objects/{key}/deps` | **Write.** Replace / add (or `{"merge": ["srcKey"]}` to union) / remove dependencies. |
 | `GET` | `/store/objects/{key}/notify` | List notify targets → `{"keys": [...]}`. |

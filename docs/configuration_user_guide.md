@@ -21,6 +21,7 @@ util.SetEnv() // set every DefaultEnv entry that is not already in the environme
 | `SQLITE_DB_URL` | `file:F:/Sqlite3/go-store.db` | Main database — unset or `:memory:` for in-memory |
 | `SQLITE_DB_FLAGS` | `?_journal_mode=WAL&_sync=normal&_mode=rwc&_busy_timeout=5000` | SQLite DSN flags |
 | `SQLITE_MAX_CONNS` | `4` | Connection pool size (file mode) |
+| `SQLITE_REAP_STALE_LOCKS` | `true` | Set `false` to keep locks of exited processes; see [lock recovery](database_user_guide.md#retention-lock-recovery) |
 | `SQLITE_ATTACH_URL` | unset | Persist-layer file database (in-memory mode) |
 | `FILE_DB_ALIAS` | `persist` | Alias of the attached persist layer |
 | `CGO_ENABLED` | `1` | Required for the SQLite driver |

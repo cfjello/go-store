@@ -313,6 +313,7 @@ func TestStoreWritesDisabled(t *testing.T) {
 		{http.MethodDelete, "/store/objects/api-child", ``},
 		{http.MethodPost, "/store/objects/api-child/publish", `{"data":{"a":1}}`},
 		{http.MethodPatch, "/store/objects/api-child/meta", `{"check":true}`},
+		{http.MethodPut, "/store/objects/api-child/threshold", `{"maxVersions":1}`},
 		{http.MethodPut, "/store/objects/api-parent/deps", `{"keys":["api-child"]}`},
 		{http.MethodDelete, "/store/objects/api-parent/deps", `{"keys":["api-child"]}`},
 		{http.MethodPut, "/store/objects/api-child/notify", `{"keys":["api-parent"]}`},
@@ -498,6 +499,17 @@ func TestWriteFlow(t *testing.T) {
 	}
 	if !meta.AlwaysRun {
 		t.Fatalf("alwaysRun not applied: %+v", meta)
+	}
+
+	rec = doJSON(t, e.writable, http.MethodPut, "/store/objects/w-flow/threshold", `{"maxVersions":1}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"maxVersions":1`) {
+		t.Fatalf("threshold: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, body := range []string{`{}`, `{"maxVersions":-1}`} {
+		rec = doJSON(t, e.writable, http.MethodPut, "/store/objects/w-flow/threshold", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("threshold %s: expected 400, got %d", body, rec.Code)
+		}
 	}
 
 	// fixed is frozen once the object is initialized.

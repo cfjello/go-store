@@ -53,15 +53,17 @@ Four data tables are created in both the main and the attached schema:
 | `graph` | Stored dependency/run graphs, keyed by `graph_id`. |
 | `job` | Job definitions, keyed by `(job_id, meta_key)`. |
 
-The coordination schema also has `retention_policies`, `retention_locks`, `retention_ranges`, `restock_claims`, `version_order`, and `version_clock`. It is `main` for a file database and the attached file schema for an in-memory main database. Generated IDs, the version row, and its insertion-order entry are committed together. Existing rows are initially ordered by ID; their original insertion order cannot be recovered. Ordering entries are retained after payload cleanup and can grow over time.
+The coordination schema also has `retention_policies`, `retention_locks`, `retention_ranges`, `retention_parents`, `restock_claims`, `version_order`, and `version_clock`. It is `main` for a file database and the attached file schema for an in-memory main database. Generated IDs, the version row, and its insertion-order entry are committed together. Existing rows are initially ordered by ID; their original insertion order cannot be recovered. Cleanup removes a pruned version's ordering entry, except with an attached persist layer, where another process may still hold the version in memory; there the entries are retained and grow over time.
 
 Every write is a **new row**, never an update-in-place: versions are immutable and time-ordered by their ULID store IDs. `GetCurrStoreID(key)` finds the newest version of a key; the store's `Get` then fetches that row. `UnRegister` only stamps the metadata's `SoftDel` field. History is preserved unless [version retention](store_user_guide.md#version-retention) was enabled for that key.
 
 ## Retention lock recovery
 
-Locks are deliberately not expired: a paused process could still need its versions. A crash or failed lock release can leave rows behind, preventing cleanup. Errors are logged, and blocked cleanup retries in the background.
+Locks are deliberately not expired: a paused process could still need its versions. A crash or failed lock release can leave rows behind, preventing cleanup. Errors are logged, and blocked cleanup retries in the background with a delay that doubles from 1 to 30 seconds.
 
-Inspect `retention_locks`, `retention_ranges`, and `restock_claims` in the coordination database. `owner_id` contains the host, process ID, and a unique instance ULID; a lock's `data_id` is empty for a temporary key-wide hold. **Only after confirming that the exact owner process is no longer running**, remove that owner's rows (and back up the database first):
+Rows owned by a process on the same host that no longer exists are removed automatically, at database startup and when cleanup or a restock is blocked. `DBService.ReapStaleLocks()` does the same on demand. If processes sharing the database report the same hostname but cannot see each other's process IDs (for example containers with a shared volume), set `SQLITE_REAP_STALE_LOCKS=false` in all of them, or live locks could be removed.
+
+Locks from other hosts, from a reused process ID, or left by a failed release in a live process need manual handling. Inspect `retention_locks`, `retention_ranges`, and `restock_claims` in the coordination database. `owner_id` contains the host, process ID, and a unique instance ULID; a lock's `data_id` is empty for a temporary key-wide hold. **Only after confirming that the exact owner process is no longer running**, remove that owner's rows (and back up the database first):
 
 ```sql
 SELECT owner_id, meta_key, data_id FROM retention_locks;
@@ -103,6 +105,7 @@ err = db.Close()                       // detaches the persist layer, closes, cl
 | `SQLITE_DB_URL` | `file:F:/Sqlite3/go-store.db` (package default) | Main database — set `:memory:` explicitly for in-memory |
 | `SQLITE_DB_FLAGS` | `?_journal_mode=WAL&_sync=normal&_mode=rwc&_busy_timeout=5000` | DSN query flags |
 | `SQLITE_MAX_CONNS` | `4` | Pool size in file mode |
+| `SQLITE_REAP_STALE_LOCKS` | `true` | `false` disables [automatic stale lock removal](#retention-lock-recovery) |
 | `SQLITE_ATTACH_URL` | unset | Persist-layer file to attach in in-memory mode |
 | `FILE_DB_ALIAS` | `persist` | Schema alias for the attached persist layer |
 | `CGO_ENABLED` | `1` | Required by `mattn/go-sqlite3` |

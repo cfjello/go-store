@@ -207,7 +207,7 @@ rg, err := js.ExecRunGraph("latte-1")
 
 Execution is level-aware: nodes at the same depth run concurrently, and moving up a branch waits for every deeper in-flight call to finish. A failed lookup or call stops later launches and is returned as an error; the partially updated `RunGraph` is discarded.
 
-While execution is running, selected clean and fixed versions are protected from retention cleanup. A dirty node's key remains protected until the run ends: update methods do not report their written store ID, and another writer could publish before the job identifies it. Update methods that rely on historical versions outside the graph must explicitly use `Store.PinVersion`; see [Version retention](store_user_guide.md#version-retention).
+While execution is running, selected clean and fixed versions are protected from retention cleanup. For a dirty node, the version current at launch and everything newer stay protected until the run ends: update methods do not report their written store ID, so whatever they or other writers publish is kept. Older versions may be pruned during the run. Run-graph snapshots inherit the root key's version limit. Update methods that rely on older versions or on versions outside the graph must explicitly use `Store.PinVersion`; see [Version retention](store_user_guide.md#version-retention).
 
 ## Notification-driven runs
 

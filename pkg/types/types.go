@@ -37,7 +37,7 @@ type MetaData struct {
 }
 
 // RetentionConfig enables version cleanup for a registered key.
-// MaxVersions defaults to 100 when zero.
+// A zero MaxVersions leaves the key's current limit unchanged.
 type RetentionConfig struct {
 	MaxVersions int `json:"maxVersions,omitempty"`
 }

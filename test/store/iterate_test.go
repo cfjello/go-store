@@ -212,8 +212,8 @@ func TestRetentionDefaultAndOptOut(t *testing.T) {
 	}
 	testStore.DB.WaitRetention()
 	ids, err := testStore.DB.ListVersions(key, 200, "")
-	if err != nil || len(ids) != 100 {
-		t.Fatalf("default retention = %d versions, error %v; want 100", len(ids), err)
+	if err != nil || len(ids) != 105 {
+		t.Fatalf("empty retention config = %d versions, error %v; want no default limit", len(ids), err)
 	}
 
 	unlimited := key + "-unlimited"
@@ -276,6 +276,52 @@ func TestRetentionBatchesAndSharedPolicyChanges(t *testing.T) {
 	if err != nil || len(ids) != 3 {
 		t.Fatalf("versions after shared policy disabled = %d, error %v", len(ids), err)
 	}
+}
+
+func TestThresholdSetsPreservesAndRemovesLimit(t *testing.T) {
+	key := keyOf(t)
+	if err := testStore.Threshold(key, 2); err == nil {
+		t.Fatal("threshold on an unregistered key must fail")
+	}
+	register(t, key, "v", false)
+	for i := 0; i < 5; i++ {
+		set(t, key, "v")
+	}
+	if err := testStore.Threshold(key, -1); err == nil {
+		t.Fatal("negative threshold must fail")
+	}
+	assert := func(versions, limit int) {
+		t.Helper()
+		testStore.DB.WaitRetention()
+		ids, err := testStore.DB.ListVersions(key, 20, "")
+		if err != nil || len(ids) != versions {
+			t.Fatalf("versions = %v, error %v; want %d", ids, err, versions)
+		}
+		meta, err := testStore.GetMeta(key)
+		got := 0
+		if meta.Retention != nil {
+			got = meta.Retention.MaxVersions
+		}
+		if err != nil || got != limit {
+			t.Fatalf("metadata limit = %d, error %v; want %d", got, err, limit)
+		}
+	}
+	if err := testStore.Threshold(key, 2); err != nil {
+		t.Fatal(err)
+	}
+	assert(2, 2)
+	for _, retention := range []*types.RetentionConfig{nil, {}} {
+		if _, err := testStore.RegisterRaw(types.RegisterArgs{Key: key, Object: "v", Retention: retention}); err != nil {
+			t.Fatal(err)
+		}
+		set(t, key, "v")
+		assert(2, 2)
+	}
+	if err := testStore.Threshold(key, 0); err != nil {
+		t.Fatal(err)
+	}
+	set(t, key, "v")
+	assert(3, 0)
 }
 
 func TestPublishRequiresRegistration(t *testing.T) {

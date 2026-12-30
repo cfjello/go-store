@@ -55,6 +55,11 @@ func initDB(db *sql.DB, reset bool, alias string) error {
 	)`); err != nil {
 		return err
 	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.retention_parents (
+		meta_key TEXT PRIMARY KEY, parent_key TEXT NOT NULL
+	)`); err != nil {
+		return err
+	}
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.version_order (
 		seq INTEGER PRIMARY KEY AUTOINCREMENT, meta_key TEXT NOT NULL, data_id TEXT NOT NULL,
 		UNIQUE(meta_key, data_id)
@@ -62,6 +67,9 @@ func initDB(db *sql.DB, reset bool, alias string) error {
 		return err
 	}
 	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS " + schema + ".idx_version_order_id ON version_order(data_id)"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS " + schema + ".idx_version_order_key_seq ON version_order(meta_key, seq)"); err != nil {
 		return err
 	}
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + schema + `.version_clock (
@@ -243,6 +251,9 @@ func dropTables(db *sql.DB, reset bool, alias string) error {
 		return err
 	}
 	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".retention_policies"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".retention_parents"); err != nil {
 		return err
 	}
 	if _, err := db.Exec("DROP TABLE IF EXISTS " + schema + ".version_order"); err != nil {

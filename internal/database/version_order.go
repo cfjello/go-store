@@ -146,6 +146,8 @@ func (s *DBService) TryRestockClaim(ctx context.Context, key string) (func(), bo
 		return nil, false, err
 	}
 	if count == 0 {
+		// The holder may have crashed; the caller retries.
+		s.maybeReapStaleLocks()
 		return nil, false, nil
 	}
 	var once sync.Once

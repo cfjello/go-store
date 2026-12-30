@@ -104,9 +104,18 @@ _, err := s.Register(types.RegisterArgs{
 })
 ```
 
-An empty `RetentionConfig` defaults to 100 versions; a negative limit is invalid. Omitting `Retention` disables cleanup for the key. Re-registering the key changes the shared policy. Cleanup starts after registration or writes and resumes after database startup; it runs in background batches and deletes older versions, including their published copies. SQLite operations and the short-lived coordination locks can still contend with reads and writes.
+The limit can also be changed at any time with `Threshold`:
 
-The limit is soft: the latest inserted versions, versions pinned by running jobs or iterators, and the highest-ID row in each database layer are retained. The latter preserves current-ID and fallback reads. An open iterator holds its current version until restock or `Close`; restocking and all-version iterators also protect unread versions. Always close iterators. Jobs pin selected clean and fixed inputs and protect a dirty node's key until the run ends, because its update method does not identify the version it wrote.
+```go
+err := s.Threshold("maker-1", 20) // keep 20 versions
+err = s.Threshold("maker-1", 0)   // remove the limit
+```
+
+There is no default limit. Registering without `Retention`, or with an empty `RetentionConfig`, leaves the key's current limit unchanged; only `Threshold(key, 0)` removes it. A negative limit is invalid, and `Threshold` requires a registered key. A job's run-graph key (`<root>_job`) inherits the root key's limit unless it has its own.
+
+Cleanup starts after registration, threshold changes or writes and resumes after database startup; it runs in background batches and deletes older versions, including their published copies. SQLite operations and the short-lived coordination locks can still contend with reads and writes.
+
+The limit is soft: the latest inserted versions, versions protected by running jobs or iterators, and the highest-ID row in each database layer are retained. The latter preserves current-ID and fallback reads. An open iterator holds its current version until restock or `Close`; restocking and all-version iterators also protect unread versions. Always close iterators. A running job pins its selected clean and fixed inputs. For a dirty node it protects the version that was current when the node was launched and everything newer, so older versions can still be pruned during the run.
 
 To keep a historical ID beyond a single `Get`, explicitly pin it before it can be pruned:
 
@@ -118,7 +127,7 @@ if err != nil {
 defer release()
 ```
 
-`GetCurrStoreID` alone does not pin an ID. Update methods that read historical IDs outside their job graph must pin them explicitly. Old run-graph snapshots and pagination cursors do not pin their referenced versions; historical reads can fail after cleanup.
+`GetCurrStoreID` alone does not pin an ID. Update methods that read historical IDs outside their job graph, or older than the version current at node launch, must pin them explicitly. Old run-graph snapshots and pagination cursors do not pin their referenced versions; historical reads can fail after cleanup.
 
 Cleanup coordinates cooperating processes through SQLite, using the main database in file mode or the attached database in memory mode. All processes must use this version of the library and the same coordination database, with reliable SQLite filesystem locking; direct SQL writes or deletions bypass the protection. Pins and short-lived read/write holds are stored in SQLite, so even reads require database write access. See [Database and Persistence](database_user_guide.md#retention-lock-recovery) for crash recovery.
 
